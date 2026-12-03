@@ -4,14 +4,16 @@ Agent brief for the Windows PC after Vivado 2022.2 is installed. Goal: produce a
 
 ## Checklist
 
-- [ ] Edit `boards/libresdr/apply_overlay.py`: `gps_pps` G15/LVCMOS33 → K18/LVCMOS25; update `docs/LIBRESDR.md` wiring table
-- [ ] Run `docker-run.sh --target libresdr --prepare-hdl`; verify prepared `system_constr.xdc` has K18 not G15 for `gps_pps`
-- [ ] Run `tools/build-libresdr-hdl.ps1` with Vivado 2022.2; produce `output/libresdr-hdl/system_top.bit`
+- [x] Edit `boards/libresdr/apply_overlay.py`: `gps_pps` G15 → **K18 / LVCMOS33** (bank 35; not LVCMOS25); update `docs/LIBRESDR.md` wiring table
+- [x] Run `docker-run.sh --target libresdr --prepare-hdl`; verify prepared `system_constr.xdc` has K18 not G15 for `gps_pps`
+- [x] Run `tools/build-libresdr-hdl.ps1` with Vivado 2022.2; produce `output/libresdr-hdl/system_top.bit`
 - [ ] Ship `system_top.bit` + SHA256 + git commit to Linux for `docker --prebuilt-bit` packaging
+
+> **Pin standard correction:** xc7z020clg400 pin K18 is `IO_L12N_T1_MRCC_35` (bank **35**), same bank as K14/J14/G15. LibreSDR bank 35 is 3.3 V — use **LVCMOS33**. An earlier draft said bank 34 / LVCMOS25; that fails Vivado DRC `BIVC-1` (mixed VCCO in bank 35).
 
 ## Goal
 
-Produce `output/libresdr-hdl/system_top.bit` for **LibreSDR / HamGeek XC7Z020** where `gps_pps` is constrained to the **front-panel PPS MMCX path** (`PPS_IN` = **K18**, bank 34, **LVCMOS25**), not CN1 `EXT_GPIO0` (**G15**).
+Produce `output/libresdr-hdl/system_top.bit` for **LibreSDR / HamGeek XC7Z020** where `gps_pps` is constrained to the **front-panel PPS MMCX path** (`PPS_IN` = **K18**, bank 35, **LVCMOS33**), not CN1 `EXT_GPIO0` (**G15**).
 
 Packaging the rootfs/SD image can happen later on the Linux machine with:
 
@@ -50,7 +52,7 @@ flowchart LR
 
 ## Step 1 — Change the PPS pin in the overlay (before prepare-hdl)
 
-Edit `boards/libresdr/apply_overlay.py` so the XDC replacement for `gps_pps` uses **K18 / LVCMOS25**, not G15 / LVCMOS33.
+Edit `boards/libresdr/apply_overlay.py` so the XDC replacement for `gps_pps` uses **K18 / LVCMOS33**, not G15.
 
 Current snippet (replace this):
 
@@ -65,15 +67,15 @@ set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVCMOS33} [get_ports gps_uart_tx]
 New snippet:
 
 ```python
-"""# LibreSDR front-panel PPS MMCX: net PPS_IN on bank 34 (VCCO=2.5V) pin K18.
+"""# LibreSDR front-panel PPS MMCX: net PPS_IN on bank 35 pin K18 (same VCCO=3.3V bank as CN1).
 # Keep UART on expansion header pins for optional on-SDR NMEA later.
-set_property -dict {PACKAGE_PIN K18 IOSTANDARD LVCMOS25 PULLDOWN TRUE} [get_ports gps_pps]
+set_property -dict {PACKAGE_PIN K18 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps]
 set_property -dict {PACKAGE_PIN K14 IOSTANDARD LVCMOS33} [get_ports gps_uart_rx]
 set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVCMOS33} [get_ports gps_uart_tx]
 """,
 ```
 
-Also update the wiring table in `docs/LIBRESDR.md` to document PPS = front MMCX / K18 / LVCMOS25 (so the next human/agent is not misled by the old G15 table).
+Also update the wiring table in `docs/LIBRESDR.md` to document PPS = front MMCX / K18 / LVCMOS33 (so the next human/agent is not misled by the old G15 table).
 
 **Do not** change Pluto+ F20/MIO9 paths; this is LibreSDR-only.
 
@@ -93,7 +95,7 @@ This populates `output/libresdr-hdl/` with pinned PlutoSDR v0.38 + LibreSDR patc
 Select-String -Path output\libresdr-hdl\**\system_constr.xdc -Pattern "gps_pps|K18|G15"
 ```
 
-Expect `PACKAGE_PIN K18` + `LVCMOS25` on `gps_pps`, and **no** `G15` on `gps_pps`. If G15 is still present, the overlay edit was not applied — fix and re-run `--prepare-hdl` (clean `output/libresdr-hdl` if needed).
+Expect `PACKAGE_PIN K18` + `LVCMOS33` on `gps_pps`, and **no** `G15` on `gps_pps`. If G15 is still present, the overlay edit was not applied — fix and re-run `--prepare-hdl` (clean `output/libresdr-hdl` if needed).
 
 ## Step 3 — Synthesize / implement with Vivado 2022.2
 
@@ -125,7 +127,7 @@ Copy to the Linux packaging machine:
 1. `output/libresdr-hdl/system_top.bit`
 2. SHA256 of that file
 3. Note of Vivado version + git commit hash of the plutoplus-gps-timing tree used
-4. Confirmation that prepared `system_constr.xdc` showed K18/LVCMOS25
+4. Confirmation that prepared `system_constr.xdc` showed K18/LVCMOS33
 
 Linux follow-up (out of scope for the Windows agent, but the contract is):
 

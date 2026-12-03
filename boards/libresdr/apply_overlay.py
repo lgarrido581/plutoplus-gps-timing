@@ -218,8 +218,9 @@ replace(
 set_property  -dict {PACKAGE_PIN  J14  IOSTANDARD LVCMOS33} [get_ports pl_spi_miso]
 set_property  -dict {PACKAGE_PIN  N15  IOSTANDARD LVCMOS33} [get_ports pl_spi_mosi]
 """,
-    """# LibreSDR GPS header: bank 35 is powered at 3.3 V.
-set_property -dict {PACKAGE_PIN G15 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps]
+    """# LibreSDR front-panel PPS MMCX: net PPS_IN on bank 35 pin K18 (same VCCO=3.3V bank as CN1).
+# Keep UART on expansion header pins for optional on-SDR NMEA later.
+set_property -dict {PACKAGE_PIN K18 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps]
 set_property -dict {PACKAGE_PIN K14 IOSTANDARD LVCMOS33} [get_ports gps_uart_rx]
 set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVCMOS33} [get_ports gps_uart_tx]
 """,

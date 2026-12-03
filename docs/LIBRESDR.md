@@ -8,18 +8,23 @@ The `libresdr` target ports the GPS timing stack to the LibreSDR Rev.5
 
 ## Wiring
 
-All three signals are bank-35 3.3 V LVCMOS.
+Bank 35 is powered at 3.3 V LVCMOS.
 
-| GPS signal | LibreSDR signal | Zynq pin | FPGA direction |
-|---|---|---|---|
-| PPS | `EXT_GPIO0` | G15 | input |
-| TX | `EXT_GPIO1` | K14 | UART RX input |
-| RX (optional) | `EXT_GPIO2` | J14 | UART TX output |
-| Ground | GND | — | — |
+| GPS signal | LibreSDR signal | Zynq pin | I/O standard | FPGA direction |
+|---|---|---|---|---|
+| PPS | Front-panel PPS MMCX (`PPS_IN`) | K18 (bank 35) | LVCMOS33 | input |
+| TX | `EXT_GPIO1` | K14 (bank 35) | LVCMOS33 | UART RX input |
+| RX (optional) | `EXT_GPIO2` | J14 (bank 35) | LVCMOS33 | UART TX output |
+| Ground | GND | — | — | — |
+
+PPS comes from the front MMCX through R133/R135 and U25 (`SN74AHC1G14`) onto
+net `PPS_IN` (K18). Do not use CN1 `EXT_GPIO0` (G15) for PPS in this target.
+K18 is bank 35 (`IO_L12N_T1_MRCC_35`), same VCCO as the CN1 UART pins — use
+LVCMOS33, not LVCMOS25.
 
 GPS TX crosses to the radio's RX. K14/J14 are reclaimed from the reference
 design's expansion SPI interface; that SPI interface is unavailable in this
-target. Use 3.3 V TTL UART, never RS-232 or 5 V logic.
+target. Use 3.3 V TTL UART on the expansion header, never RS-232 or 5 V logic.
 
 ## Windows prerequisites
 

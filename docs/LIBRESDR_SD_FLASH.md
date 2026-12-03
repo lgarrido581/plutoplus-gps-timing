@@ -36,7 +36,7 @@ Stock v2.0.4 image:
 - GPS TX → EXT_GPIO1 (**K14**)
 - optional 10 MHz → front 10 MHz connector for frequency discipline
 
-Branch `libresdr-mmcx-pps` remaps PPS to front MMCX / **K18** / LVCMOS25 — see
+Branch `libresdr-mmcx-pps` remaps PPS to front MMCX / **K18** / LVCMOS33 — see
 [`WINDOWS_MMCX_PPS_BITSTREAM_PLAN.md`](WINDOWS_MMCX_PPS_BITSTREAM_PLAN.md).
 
 Do **NOT** flash QSPI until SD smoke tests pass. `libre.frm` may be included on
