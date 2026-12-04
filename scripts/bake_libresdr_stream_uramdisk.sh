@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SD="${1:-$ROOT/output/libresdr-sd}"
-DROPIN="${2:-$ROOT/output/libresdr-stream-dropin/pluto_ctld-v2.2.0}"
+DROPIN="${2:-$ROOT/output/libresdr-stream-dropin/pluto_ctld-v2.3.0}"
 PPS_SRC_SH="${PPS_SRC_SH:-$ROOT/hdl/pps_counter/set_pps_source.sh}"
 WORKDIR="${TMPDIR:-/tmp}/libresdr-ramdisk-bake-$$"
 

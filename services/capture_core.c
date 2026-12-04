@@ -356,6 +356,34 @@ long long capture_set_rate(struct iio_channel *p_rx, long long rate_hz) {
     return cur;
 }
 
+long long capture_rx_sample_rate(long long set_hz, char *err, size_t errlen) {
+    if (err && errlen) err[0] = '\0';
+    struct iio_context *ctx = iio_create_local_context();
+    if (!ctx) {
+        if (err && errlen) snprintf(err, errlen, "no local iio context");
+        return -1;
+    }
+    struct iio_device *phy = iio_context_find_device(ctx, "ad9361-phy");
+    struct iio_channel *p_rx = phy ? iio_device_find_channel(phy, "voltage0", false) : NULL;
+    if (!phy || !p_rx) {
+        iio_context_destroy(ctx);
+        if (err && errlen) snprintf(err, errlen, "ad9361-phy voltage0 not found");
+        return -1;
+    }
+    long long cur = 0;
+    if (set_hz > 0)
+        cur = capture_set_rate(p_rx, set_hz);
+    else if (iio_channel_attr_read_longlong(p_rx, "sampling_frequency", &cur) != 0) {
+        iio_context_destroy(ctx);
+        if (err && errlen) snprintf(err, errlen, "sampling_frequency read failed");
+        return -1;
+    } else {
+        rate_note(cur);
+    }
+    iio_context_destroy(ctx);
+    return cur;
+}
+
 double capture_rate_settle_left(long long cur_rate_hz) {
     rate_note(cur_rate_hz);
     double left = RATE_SETTLE_S - (mono_s() - g_rate_since);

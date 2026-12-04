@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.3.1 — ZMQ `xo_status` (LibreSDR package)
+
+Userspace / services: same dual-PPS mux bitstream as the v2.3.0 LibreSDR lab image.
+Adds a proper ctl API so hosts can wait for sample-clock lock without SSH.
+
+### pluto_ctld: `xo_status`
+
+- New op `xo_status` (ICD §7e; `"xo_status"` in `ping` `caps`).
+  - Returns parsed `/run/xo_state` (`state`, `locked`, `nominal`, `holdover_s`, `raw`)
+    plus live IIO `sample_rate_hz`.
+  - Optional `sample_rate_hz` sets the AD9361 RX rate when **not** streaming and clears a
+    stale `/tmp/pluto_ctld.capturing` lock so `xo_correct` can re-derive.
+- **Why:** continuous `stream_start` holds the capturing lock, so xo cannot re-lock mid-
+  stream after a rate change. Clients must prepare the rate and wait for `LOCKED` first.
+- Helper: `capture_rx_sample_rate()` in `capture_core`.
+
+### Packaging
+
+- LibreSDR SD / `libre.frm` / `libre.dfu` rebuilt with this `pluto_ctld`.
+- Drop-in binary: `output/libresdr-stream-dropin/pluto_ctld-v2.3.0` (volatile install via
+  `scripts/install_pluto_ctld_stream.sh`).
+
 ## v2.2.0 — continuous GPS-timed stream, cyclic TX, gate and rate-change fixes
 
 Services only: the FPGA bitstream is the pinned known-good `working.bit` (fpga@1 sha256

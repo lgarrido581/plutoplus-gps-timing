@@ -70,6 +70,16 @@ so `xo_correct` never started even though the sample-clock latch was fine.
 
 ---
 
+### 3b. ZMQ `xo_status` (pre-stream wait without SSH)
+
+**What:** `pluto_ctld` gains `xo_status` (optional `sample_rate_hz` prep) that returns parsed
+`/run/xo_state` plus the live RX sample rate. Advertised in `ping` `caps`.
+
+**Why:** Clients must lock at the stream rate *before* `stream_start` (the capturing lock
+blocks mid-stream re-lock). SSH/`cat` was a lab hack; this is the proper ctl API.
+
+---
+
 ### 4. LibreSDR TDD restore so `stream_start` keeps running
 
 **What:** On restore, latch TDD channel 1 **HIGH** for free-run (instead of an “ARMED full-open window”), and disable before re-arm so polarity can go LOW again for PPS-gated capture.
