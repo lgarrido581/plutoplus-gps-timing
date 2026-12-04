@@ -517,7 +517,9 @@ start() {
 		# later, but sample-clock lock must not wait on it.
 		# On a non-hwlatch build pps_present stays 0, so this never starts (intended).
 		while :; do
-			[ "$(devmem $STATUS_REG 32 2>/dev/null)" = "0x00000001" ] && break
+			# STATUS bit0 = pps_present; bit1 may mirror pps_src on dual-PPS mux builds.
+			st=$(devmem $STATUS_REG 32 2>/dev/null || echo 0)
+			[ "$(( $(printf '%d' "$st" 2>/dev/null || echo 0) & 1 ))" = "1" ] && break
 			sleep 5
 		done
 		exec sh $DAEMON >> $LOG 2>&1

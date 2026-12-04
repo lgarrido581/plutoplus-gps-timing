@@ -18,7 +18,10 @@ SRATE_F=/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency
 XO_AVAIL=/sys/bus/iio/devices/iio:device0/xo_correction_available
 if sleep 0.2 2>/dev/null; then NAP="sleep 0.2"; else NAP="sleep 1"; fi
 
-[ "$(devmem 0x7C460008 32)" = "0x00000001" ] || { echo "ERROR: PPS latch not present (STATUS!=1)" >&2; exit 1; }
+_st=$(devmem 0x7C460008 32)
+[ "$(( $(printf '%d' "$_st" 2>/dev/null || echo 0) & 1 ))" = "1" ] || {
+  echo "ERROR: PPS latch not present (STATUS=$_st bit0=0)" >&2; exit 1
+}
 
 # NOMINAL = counts/GPS-second = the AD936x l_clk. AUTO-DERIVE it from the sysfs
 # sample rate x the measured l_clk multiple (1x in 1r1t, 2x in 2r2t), so it is correct
