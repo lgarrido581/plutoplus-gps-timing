@@ -424,6 +424,9 @@ static int run_epoch(sess_t *s, const stream_req_t *r, unsigned epoch, uint32_t 
         h->seq = (*seq)++;
         h->flags = (last ? IQW_F_LAST : 0);
         if (k == 0) {
+            /* Refresh each epoch so readers see live discipline state, not only
+             * whatever xo_correct reported at stream_start. */
+            g.xo_locked = xo_locked();
             h->flags |= IQW_F_EPOCH_START | (g.xo_locked ? IQW_F_XO_LOCKED : 0);
             if (prev_end == END_OVERFLOW || prev_end == END_LAG || prev_end == END_SEND ||
                 prev_end == END_REFILL)

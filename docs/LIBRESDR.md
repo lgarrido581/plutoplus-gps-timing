@@ -8,19 +8,27 @@ The `libresdr` target ports the GPS timing stack to the LibreSDR Rev.5
 
 ## Wiring
 
-Bank 35 is powered at 3.3 V LVCMOS.
+Bank 35 is powered at 3.3 V LVCMOS. Both PPS connectors are constrained; software
+selects which feeds `pps_counter` and `/dev/pps0` (`pps_counter` CTRL[2]).
 
-| GPS signal | LibreSDR signal | Zynq pin | I/O standard | FPGA direction |
-|---|---|---|---|---|
-| PPS | Front-panel PPS MMCX (`PPS_IN`) | K18 (bank 35) | LVCMOS33 | input |
-| TX | `EXT_GPIO1` | K14 (bank 35) | LVCMOS33 | UART RX input |
-| RX (optional) | `EXT_GPIO2` | J14 (bank 35) | LVCMOS33 | UART TX output |
-| Ground | GND | — | — | — |
+| GPS signal | LibreSDR signal | Zynq pin | Port | CTRL[2] | I/O standard |
+|---|---|---|---|---|---|
+| PPS (CN1) | `EXT_GPIO0` | G15 (bank 35) | `gps_pps_cn1` → `pps_in` | `0` (reset default) | LVCMOS33 |
+| PPS (MMCX) | Front PPS MMCX (`PPS_IN`) | K18 (bank 35) | `gps_pps_mmcx` → `pps_in_alt` | `1` | LVCMOS33 |
+| TX | `EXT_GPIO1` | K14 (bank 35) | UART RX | — | LVCMOS33 |
+| RX (optional) | `EXT_GPIO2` | J14 (bank 35) | UART TX | — | LVCMOS33 |
+| Ground | GND | — | — | — | — |
 
-PPS comes from the front MMCX through R133/R135 and U25 (`SN74AHC1G14`) onto
-net `PPS_IN` (K18). Do not use CN1 `EXT_GPIO0` (G15) for PPS in this target.
-K18 is bank 35 (`IO_L12N_T1_MRCC_35`), same VCCO as the CN1 UART pins — use
-LVCMOS33, not LVCMOS25.
+MMCX path: R133/R135 → U25 (`SN74AHC1G14`) → `PPS_IN` (K18). G15 and K18 are
+both bank 35 — use **LVCMOS33**, not LVCMOS25. Select source at runtime:
+
+```sh
+set_pps_source.sh mmcx   # or cn1; persists via /etc/gps-pps-source when present
+# equivalent: devmem 0x7C460004 32 0x5   # enable|pps_src for MMCX
+```
+
+See `docs/WINDOWS_MMCX_PPS_BITSTREAM_PLAN.md` for the Vivado rebuild that includes
+the mux.
 
 GPS TX crosses to the radio's RX. K14/J14 are reclaimed from the reference
 design's expansion SPI interface; that SPI interface is unavailable in this

@@ -65,6 +65,30 @@ chmod +x "$OVERLAY/etc/init.d/S50gpsd"
 
 cp /build/hdl-src/pps_counter/xo_correct.sh "$OVERLAY/usr/bin/xo_correct.sh"
 chmod +x "$OVERLAY/usr/bin/xo_correct.sh"
+if [ -f /build/hdl-src/pps_counter/set_pps_source.sh ]; then
+    cp /build/hdl-src/pps_counter/set_pps_source.sh "$OVERLAY/usr/bin/set_pps_source.sh"
+    chmod +x "$OVERLAY/usr/bin/set_pps_source.sh"
+fi
+# LibreSDR: both CN1 and MMCX PPS are wired; default to front MMCX after boot.
+if [ "$BOARD_NAME" = "libresdr" ]; then
+    echo mmcx > "$OVERLAY/etc/gps-pps-source"
+    cat > "$OVERLAY/etc/init.d/S48gps-pps-source" <<'EOF'
+#!/bin/sh
+# Apply /etc/gps-pps-source to pps_counter CTRL[2] before gpsd/xo_correct.
+case "$1" in
+  start)
+    src=mmcx
+    [ -f /etc/gps-pps-source ] && src=$(tr -d '[:space:]' </etc/gps-pps-source)
+    if [ -x /usr/bin/set_pps_source.sh ]; then
+        /usr/bin/set_pps_source.sh "$src" || true
+    fi
+    ;;
+  stop) ;;
+  *) echo "Usage: $0 {start|stop}"; exit 1 ;;
+esac
+EOF
+    chmod +x "$OVERLAY/etc/init.d/S48gps-pps-source"
+fi
 cat > "$OVERLAY/etc/init.d/S70xocorrect" <<'EOF'
 #!/bin/sh
 # Frequency lock needs PPS latch only; do not wait on chrony (needs NMEA/TOD).

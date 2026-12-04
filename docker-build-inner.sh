@@ -687,6 +687,8 @@ def regen(path, marker, block):
 
 pps_conn = ("create_bd_port -dir I pps_ext\nad_connect pps_ext pps_counter_0/pps_in\n"
             if hwlatch else "ad_connect GND pps_counter_0/pps_in\n")
+# Dual-input mux port: Pluto has a single PPS pin; tie the alternate input low.
+pps_alt_conn = "ad_connect GND pps_counter_0/pps_in_alt\n"
 gpio_conn = ("create_bd_port -dir O -from 1 -to 0 pps_gpio\n"
              "ad_connect pps_counter_0/gpio_out pps_gpio\n" if gpiotest else "")
 regen(pdir + "/system_bd.tcl",
@@ -696,7 +698,7 @@ regen(pdir + "/system_bd.tcl",
       "create_bd_cell -type module -reference pps_counter pps_counter_0\n"
       "ad_connect axi_ad9361/l_clk pps_counter_0/cnt_clk\n"
       "ad_connect sys_cpu_resetn   pps_counter_0/cnt_resetn\n"
-      + pps_conn + gpio_conn +
+      + pps_conn + pps_alt_conn + gpio_conn +
       "ad_cpu_interconnect 0x7C460000 pps_counter_0\n"
       # Coincident capture: gate the RX-DMA on a PPS-anchored window. ADI's axi_tdd
       # re-syncs its frame only ONCE at enable (not on each sync_in pulse), so its
