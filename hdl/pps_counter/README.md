@@ -52,6 +52,18 @@ during `adi_project_create`, before the top-level file list is added.
 For the HW-latch upgrade later: replace the `GND` connect with the PPS PL pin
 (a `create_bd_port` + `ad_connect` + an XDC `set_property PACKAGE_PIN` line).
 
+### Dual PPS mux (LibreSDR)
+
+`pps_in_alt` + CTRL[2] select a second package pin without a new bitstream.
+LibreSDR wires CN1/G15 → `pps_in`, MMCX/K18 → `pps_in_alt`, and
+`pps_selected` → EMIO `/dev/pps0`. Pluto ties `pps_in_alt` to GND.
+
+```sh
+devmem 0x7C460004 32 0x5          # MMCX (enable|pps_src)
+set_pps_source.sh mmcx            # same
+python3 read_counter.py --pps-src cn1
+```
+
 ## Device tree / software access
 
 Simplest: read the registers from userspace by `mmap`-ing `/dev/mem` at the

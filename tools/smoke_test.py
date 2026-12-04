@@ -50,7 +50,7 @@ def main():
         _, o, e = c.exec_command(cmd, timeout=tmo)
         return (o.read().decode(errors="replace") + e.read().decode(errors="replace")).strip()
 
-    check("pps_present", sh("devmem 0x7C460008 32").strip() == "0x00000001",
+    check("pps_present", (int(sh("devmem 0x7C460008 32").strip(), 0) & 1) == 1,
           "STATUS bit0")
     p0 = sh("devmem 0x7C460018 32"); time.sleep(2); p1 = sh("devmem 0x7C460018 32")
     check("pps_advancing", p0 != p1, f"{p0}->{p1}")

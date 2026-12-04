@@ -12,10 +12,15 @@
 //   * HARDWARE latch (needs PPS routed to a PL pin): drive pps_in; read
 //     PPS_COUNT/PPS_DELTA -> sample-accurate (1 cnt_clk period), for TDOA.
 //
+// Dual-input mux (LibreSDR CN1 vs front MMCX; Pluto ties pps_in_alt=0):
+//   CTRL[2] selects the active PPS: 0 = pps_in, 1 = pps_in_alt (default 0).
+//   `pps_selected` mirrors the chosen pin for EMIO /dev/pps0 (or leave open).
+//
 // Register map (AXI4-Lite, 32-bit words, offset from base):
 //   0x00 ID        RO  0x50505343 ("PPSC")
-//   0x04 CTRL      RW  bit0 enable(1=run, default 1), bit1 clear(self-clearing)
-//   0x08 STATUS    RO  bit0 pps_present(1 if >=1 PPS edge seen)
+//   0x04 CTRL      RW  bit0 enable(1=run, default 1), bit1 clear(self-clearing),
+//                      bit2 pps_src (0=pps_in, 1=pps_in_alt), bit5:4 gpio_out
+//   0x08 STATUS    RO  bit0 pps_present(1 if >=1 PPS edge seen), bit1 pps_src mirror
 //   0x0C LIVE_COUNT RO current free-running counter (CDC-synced snapshot)
 //   0x10 PPS_COUNT RO  counter latched at the last PPS rising edge
 //   0x14 PPS_DELTA RO  PPS_COUNT(n) - PPS_COUNT(n-1)  (== cnt_clk Hz when locked)
@@ -47,7 +52,10 @@ module pps_counter #(
     // ---- counter clock domain ----
     input  wire                              cnt_clk,     // e.g. AD936x sample clk
     input  wire                              cnt_resetn,  // active-low reset
-    input  wire                              pps_in,      // optional PPS (tie 0 if unused)
+    input  wire                              pps_in,      // primary PPS (tie 0 if unused)
+    // Alternate PPS input for runtime mux (LibreSDR: CN1 vs MMCX). Tie 0 on
+    // single-pin boards (Pluto+). Selected by CTRL[2]; see pps_selected.
+    input  wire                              pps_in_alt,
     // DMA-start latch trigger: wire to axi_tdd tdd_channel_1 (= the RX-DMA sync =
     // the transfer-start level). A rising edge latches the free-run counter ->
     // LATCH_COUNT (0x3C) = the exact cnt_clk count of sample[0] of a TDD-gated
@@ -55,6 +63,8 @@ module pps_counter #(
     // the DMA, so it cannot wedge RX. Tie 0 if unused. Same cnt_clk domain (no CDC).
     input  wire                              latch_trig,
     output wire [1:0]                        gpio_out,    // CTRL[5:4]: test outputs (I/O voltage probe)
+    // Live mux output (pin domain): feed EMIO pps-gpio so /dev/pps0 follows CTRL[2].
+    output wire                              pps_selected,
 
     // ---- PPS-aligned TDD frame timing (cnt_clk domain) ----
     // tdd_sync is a 1-cyc pulse at each frame start, re-anchored to the GPS second
@@ -128,17 +138,22 @@ module pps_counter #(
     // ----------------------------------------------------------------- //
     // Control bits live in the AXI domain, synced into the counter domain
     // ----------------------------------------------------------------- //
-    reg        ctrl_enable = 1'b1;
-    reg        ctrl_clear  = 1'b0;     // pulse
-    reg  [1:0] ctrl_gpio   = 2'b00;    // CTRL[5:4] -> gpio_out (I/O voltage test)
-    assign     gpio_out    = ctrl_gpio;
-    reg  [1:0] en_sync, clr_sync;
+    reg        ctrl_enable  = 1'b1;
+    reg        ctrl_clear   = 1'b0;    // pulse
+    reg        ctrl_pps_src = 1'b0;    // 0=pps_in, 1=pps_in_alt
+    reg  [1:0] ctrl_gpio    = 2'b00;   // CTRL[5:4] -> gpio_out (I/O voltage test)
+    assign     gpio_out     = ctrl_gpio;
+    // Combinatorial pin mux for EMIO (GPIO can tolerate async select glitch on write).
+    assign     pps_selected = ctrl_pps_src ? pps_in_alt : pps_in;
+    reg  [1:0] en_sync, clr_sync, src_sync;
     always @(posedge cnt_clk) begin
         en_sync  <= {en_sync[0],  ctrl_enable};
         clr_sync <= {clr_sync[0], ctrl_clear};
+        src_sync <= {src_sync[0], ctrl_pps_src};
     end
     wire cnt_en  = en_sync[1];
     wire cnt_clr = clr_sync[1];
+    wire pps_mux = src_sync[1] ? pps_in_alt : pps_in;
 
     // ----------------------------------------------------------------- //
     // TDD config (AXI domain). CDC contract: write these while TDD is
@@ -225,7 +240,7 @@ module pps_counter #(
             counter <= 0; pps_count <= 0; pps_prev <= 0;
             pps_delta <= 0; pps_seq <= 0; pps_meta <= 0; pps_d <= 0; pps_tick_r <= 0;
         end else begin
-            pps_meta <= {pps_meta[0], pps_in};
+            pps_meta <= {pps_meta[0], pps_mux};
             pps_d    <= pps_s;
             pps_tick_r <= pps_rise;
             if (cnt_clr) counter <= 0;
@@ -373,7 +388,8 @@ module pps_counter #(
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
             s_axi_awready <= 0; s_axi_wready <= 0; s_axi_bvalid <= 0;
-            s_axi_bresp <= 0; ctrl_enable <= 1'b1; ctrl_clear <= 1'b0; ctrl_gpio <= 2'b00;
+            s_axi_bresp <= 0; ctrl_enable <= 1'b1; ctrl_clear <= 1'b0;
+            ctrl_pps_src <= 1'b0; ctrl_gpio <= 2'b00;
             tdd_ctrl <= 5'd0; frame_len <= 32'd0;
             rx_start <= 32'd0; rx_stop <= 32'd0; tx_start <= 32'd0; tx_stop <= 32'd0;
             frame_len_m2 <= 32'hFFFFFFFE;
@@ -396,9 +412,10 @@ module pps_counter #(
             if (s_axi_awready && s_axi_awvalid && s_axi_wready && s_axi_wvalid) begin
                 case (awaddr_q[6:2])
                     4'h1: begin                       // 0x04 CTRL
-                        ctrl_enable <= s_axi_wdata[0];
-                        ctrl_clear  <= s_axi_wdata[1];
-                        ctrl_gpio   <= s_axi_wdata[5:4];
+                        ctrl_enable  <= s_axi_wdata[0];
+                        ctrl_clear   <= s_axi_wdata[1];
+                        ctrl_pps_src <= s_axi_wdata[2];
+                        ctrl_gpio    <= s_axi_wdata[5:4];
                     end
                     4'h7: tdd_ctrl  <= s_axi_wdata[4:0];  // 0x1C TDD_CTRL
                     4'h8: begin
@@ -446,8 +463,8 @@ module pps_counter #(
                 s_axi_rvalid <= 1'b1; s_axi_rresp <= 2'b00;
                 case (s_axi_araddr[6:2])
                     4'h0: s_axi_rdata <= 32'h50505343;     // "PPSC"
-                    4'h1: s_axi_rdata <= {26'd0, ctrl_gpio, 2'b00, ctrl_enable};
-                    4'h2: s_axi_rdata <= {31'd0, pps_present};
+                    4'h1: s_axi_rdata <= {26'd0, ctrl_gpio, 1'b0, ctrl_pps_src, 1'b0, ctrl_enable};
+                    4'h2: s_axi_rdata <= {30'd0, ctrl_pps_src, pps_present};
                     4'h3: s_axi_rdata <= live_count;
                     4'h4: s_axi_rdata <= ppsc_s2;
                     4'h5: s_axi_rdata <= ppsd_s2;

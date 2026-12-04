@@ -14,6 +14,8 @@
 //            iqwire.h). While it runs the radio is the stream's, so capture is refused.
 //   tx_load (+ ci16 frame) / tx_start / tx_stop / tx_status -> 1 frame {"ok":...,"tx":{...}}
 //   tdd_status -> 1 frame {"ok":true,"tdd":{...}}: the axi_tdd gate (registers + latched)
+//   xo_status  -> 1 frame {"ok":true,"xo":{...}}: /run/xo_state + live RX sample rate;
+//                optional sample_rate_hz sets the AD9361 rate when not streaming
 // The client decides success purely by frame count, so on ANY failure send exactly
 // one frame, and on success exactly two.
 //
@@ -44,6 +46,8 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_term(int) { g_stop = 1; }
 
 static const char *API = "dsn.pluto_zmq.ctl/1";
+/* Coexistence lock with xo_correct.sh — see cap_lock_acquire below. */
+static const char *CAP_LOCK_PATH = "/tmp/pluto_ctld.capturing";
 
 static double now_unix() {
     struct timespec ts;
@@ -139,13 +143,14 @@ static void send_error(void *sock, const std::string &msg) {
 //   tx           tx_load (+ ci16 frame) / tx_start / tx_stop / tx_status: cyclic TX1, its
 //                start marked in a running stream (iqwire TX_START / TX_HASH)
 //   tdd_status   the axi_tdd gate's registers and what this daemon last latched
+//   xo_status    /run/xo_state + live RX sample rate; optional sample_rate_hz prep
 // max_block_size: the kernel's DMA block cap (bytes); samples x 4 must fit in it.
 static void send_ping(void *sock) {
-    char b[320];
+    char b[360];
     snprintf(b, sizeof b,
              "{\"pong\":true,\"api\":\"%s\",\"schema\":\"dsn.health/1\",\"t_unix\":%.3f,"
              "\"caps\":[\"held_arm\",\"zero_copy\",\"start_check\",\"stream\",\"tx\","
-             "\"tdd_status\"],\"max_block_size\":%lld}",
+             "\"tdd_status\",\"xo_status\"],\"max_block_size\":%lld}",
              API, now_unix(), capture_block_cap());
     send_one(sock, b);
 }
@@ -161,6 +166,120 @@ static void send_tdd_status(void *sock) {
     send_one(sock, r);
 }
 
+static const char *XO_STATE_PATH = "/run/xo_state";
+static const char *XO_STATE_PATH_ALT = "/var/run/xo_state";
+
+/* Read xo_correct's state line (last non-empty). Empty string if missing. */
+static std::string read_xo_state_line(void) {
+    const char *paths[2] = { XO_STATE_PATH, XO_STATE_PATH_ALT };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        char line[256] = "", last[256] = "";
+        while (fgets(line, sizeof line, f)) {
+            size_t n = strlen(line);
+            while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+            if (n) snprintf(last, sizeof last, "%s", line);
+        }
+        fclose(f);
+        if (last[0]) return std::string(last);
+    }
+    return "";
+}
+
+/* Pull key=value tokens from an xo_correct state line into out_* (NUL if absent). */
+static void parse_xo_kv(const std::string &line, char *state, size_t slen,
+                        long long *nominal, long long *holdover_s) {
+    if (state && slen) state[0] = '\0';
+    if (nominal) *nominal = -1;
+    if (holdover_s) *holdover_s = -1;
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i >= line.size()) break;
+        size_t start = i;
+        while (i < line.size() && line[i] != ' ' && line[i] != '\t') i++;
+        std::string tok = line.substr(start, i - start);
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = tok.substr(0, eq);
+        std::string v = tok.substr(eq + 1);
+        if (k == "state" && state && slen)
+            snprintf(state, slen, "%s", v.c_str());
+        else if (k == "nominal" && nominal)
+            *nominal = atoll(v.c_str());
+        else if (k == "holdover_s" && holdover_s)
+            *holdover_s = atoll(v.c_str());
+    }
+}
+
+static void handle_xo_status(void *sock, const std::string &body) {
+    if (stream_running()) {
+        double want = 0;
+        if (jnum(body, "sample_rate_hz", &want) && want > 0) {
+            send_error(sock, "xo_status sample_rate_hz while streaming: stream_stop first");
+            return;
+        }
+    } else {
+        /* Stale coexistence lock from a crashed stream/capture blocks xo_correct. */
+        unlink(CAP_LOCK_PATH);
+        double want = 0;
+        if (jnum(body, "sample_rate_hz", &want) && want > 0) {
+            char err[160] = "";
+            if (capture_rx_sample_rate((long long)want, err, sizeof err) < 0) {
+                send_error(sock, std::string("xo_status set sample rate: ") +
+                           (err[0] ? err : "failed"));
+                return;
+            }
+        }
+    }
+
+    char iio_err[160] = "";
+    long long srate = capture_rx_sample_rate(0, iio_err, sizeof iio_err);
+    std::string raw = read_xo_state_line();
+    char state[64] = "";
+    long long nominal = -1, holdover_s = -1;
+    parse_xo_kv(raw, state, sizeof state, &nominal, &holdover_s);
+    bool locked = (strcmp(state, "LOCKED") == 0);
+
+    std::string r = "{\"ok\":true,\"api\":\"";
+    r += API;
+    r += "\",\"xo\":{";
+    if (state[0]) {
+        r += "\"state\":\"";
+        r += json_escape(state);
+        r += "\",\"locked\":";
+        r += locked ? "true" : "false";
+    } else {
+        r += "\"state\":null,\"locked\":false";
+    }
+    if (holdover_s >= 0) {
+        char b[48];
+        snprintf(b, sizeof b, ",\"holdover_s\":%lld", holdover_s);
+        r += b;
+    } else {
+        r += ",\"holdover_s\":null";
+    }
+    if (nominal >= 0) {
+        char b[48];
+        snprintf(b, sizeof b, ",\"nominal\":%lld", nominal);
+        r += b;
+    } else {
+        r += ",\"nominal\":null";
+    }
+    if (srate >= 0) {
+        char b[48];
+        snprintf(b, sizeof b, ",\"sample_rate_hz\":%lld", srate);
+        r += b;
+    } else {
+        r += ",\"sample_rate_hz\":null";
+    }
+    r += ",\"raw\":\"";
+    r += json_escape(raw);
+    r += "\"}}";
+    send_one(sock, r);
+}
+
 // ---- capture dispatch ------------------------------------------------------
 
 // Coexistence lock with xo_correct.sh. While a capture holds the AD9361, the
@@ -171,7 +290,6 @@ static void send_tdd_status(void *sock) {
 // correction while a FRESH lock is present (it ignores a stale one via find -mmin,
 // so a crashed daemon can't block discipline forever -- and /tmp is tmpfs, cleared
 // on reboot). Best-effort: a missing file just means no extra protection.
-static const char *CAP_LOCK_PATH = "/tmp/pluto_ctld.capturing";
 static void cap_lock_acquire(void) {
     int fd = open(CAP_LOCK_PATH, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -491,6 +609,8 @@ int main(int argc, char **argv) {
             send_ping(rep);
         } else if (op == "tdd_status") {
             send_tdd_status(rep);
+        } else if (op == "xo_status") {
+            handle_xo_status(rep, body);
         } else if (op == "capture") {
             handle_capture(rep, body);
         } else if (op == "stream_start" || op == "stream_stop" || op == "stream_status") {

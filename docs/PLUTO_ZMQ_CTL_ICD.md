@@ -67,6 +67,7 @@ Request: `ping` (or `{"op":"ping"}`). Reply (1 frame):
   - `start_check` — `ctl:start_check_ms` / `ctl:start_edge_latched` are in the meta.
   - `stream`, `tx` — §7b and §7c.
   - `tdd_status` — §7d.
+  - `xo_status` — §7e.
 - `max_block_size` (bytes, absent on older builds) — the kernel's DMA block cap now;
   `samples × 4` must fit in it.
 
@@ -452,6 +453,29 @@ Request `tdd_status` (or `{"op":"tdd_status"}`). Reply, one frame:
   now. −1 means none since `pluto_ctld` started.
 - **Other clients:** a client that toggles `enable` itself makes `latched` stale. The
   example above is the idle state `pluto_ctld` leaves, with RX and TX gates both HIGH.
+
+## 7e. Sample-clock discipline — `xo_status`
+
+Advertised by `"xo_status"` in `ping`'s `caps`. Hosts poll this instead of SSH/`cat`
+`/run/xo_state`. While a stream holds `/tmp/pluto_ctld.capturing`, `xo_correct` will not
+re-lock after a rate change — set the stream rate and wait for `LOCKED` *before*
+`stream_start`.
+
+Request `{"op":"xo_status"}` or `{"op":"xo_status","sample_rate_hz":3072000}`. When
+`sample_rate_hz` is present and the radio is **not** streaming, the daemon clears a stale
+capture lock (if any), writes the AD9361 RX sample rate, then reports status. Setting the
+rate while streaming returns `{"error":...}`.
+
+Reply, one frame:
+```json
+{"ok":true,"api":"dsn.pluto_zmq.ctl/1","xo":{
+ "state":"LOCKED","locked":true,"holdover_s":0,"nominal":30720000,
+ "sample_rate_hz":3072000,"raw":"state=LOCKED holdover_s=0 xo=... nominal=30720000 ..."}}
+```
+- `state` / `locked` / `nominal` / `holdover_s` come from `xo_correct`'s state file
+  (`null` / `locked:false` if the file is missing).
+- `sample_rate_hz` is the live IIO RX rate (after an optional write).
+- Trust iqwire `XO_LOCKED` for mid-stream updates; use `xo_status` for pre-stream wait.
 
 ## 8. Security
 
