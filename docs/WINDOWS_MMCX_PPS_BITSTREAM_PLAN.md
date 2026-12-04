@@ -10,8 +10,8 @@ to Linux for firmware packaging.
 - [x] HDL: `pps_counter` dual input (`pps_in` / `pps_in_alt`) + CTRL[2] select + `pps_selected` out
 - [x] `boards/libresdr/apply_overlay.py`: both pins in XDC/top/BD; mux → EMIO GPIO 71
 - [x] Docs: `docs/LIBRESDR.md` wiring table + this plan
-- [ ] Run `docker-run.sh --target libresdr --prepare-hdl`; verify prepared `system_constr.xdc` has **both** G15 (`gps_pps_cn1`) and K18 (`gps_pps_mmcx`)
-- [ ] Run `tools/build-libresdr-hdl.ps1` with Vivado 2022.2; produce `output/libresdr-hdl/system_top.bit`
+- [x] Run `docker-run.sh --target libresdr --prepare-hdl`; verify prepared `system_constr.xdc` has **both** G15 (`gps_pps_cn1`) and K18 (`gps_pps_mmcx`)
+- [x] Run `tools/build-libresdr-hdl.ps1` with Vivado 2022.2; produce `output/libresdr-hdl/system_top.bit`
 - [ ] Ship `system_top.bit` + SHA256 + git commit to Linux for `docker --prebuilt-bit` packaging
 
 > **Pin standard:** xc7z020clg400 pins **G15** and **K18** are both bank **35**
