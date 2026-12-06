@@ -25,6 +25,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,12 +34,82 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cerrno>
 #include <cstring>
+#include <map>
 #include <string>
 
 #include "capture_core.h"
 #include "stream_core.h"
 #include "tx_core.h"
+
+// Fail-closed JSON subset for the additive stream_release preconditions only.
+// Legacy operations retain their existing readers. Escapes/non-ASCII and arrays
+// are deliberately unsupported: neither endpoint/token nor core status needs them.
+namespace release_json {
+typedef std::map<std::string, std::string> Fields;
+class Reader {
+    const std::string &s;
+    size_t p;
+    void ws() { while (p < s.size() && (s[p]==' ' || s[p]=='\t' || s[p]=='\r' || s[p]=='\n')) ++p; }
+    bool take(char c) { ws(); if (p == s.size() || s[p] != c) return false; ++p; return true; }
+    bool digit() const { return p < s.size() && s[p] >= '0' && s[p] <= '9'; }
+    bool text(std::string &out) {
+        if (!take('"')) return false;
+        size_t begin = p;
+        while (p < s.size() && s[p] != '"') {
+            unsigned char c = s[p++];
+            if (c < 0x20 || c >= 0x7f || c == '\\') return false;
+        }
+        if (p == s.size()) return false;
+        out = s.substr(begin, p - begin); ++p; return true;
+    }
+    bool value(unsigned depth) {
+        ws(); if (p == s.size()) return false;
+        if (s[p] == '{') { Fields nested; return object(nested, depth + 1); }
+        if (s[p] == '"') { std::string ignored; return text(ignored); }
+        for (const char *word : {"true", "false", "null"}) {
+            size_t n = std::char_traits<char>::length(word);
+            if (s.compare(p, n, word) == 0) { p += n; return true; }
+        }
+        if (s[p] == '-') ++p;
+        if (!digit()) return false;
+        if (s[p] == '0') ++p;
+        else while (digit()) ++p;
+        if (p < s.size() && s[p] == '.') {
+            ++p; if (!digit()) return false; while (digit()) ++p;
+        }
+        if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+            ++p; if (p < s.size() && (s[p] == '+' || s[p] == '-')) ++p;
+            if (!digit()) return false;
+            while (digit()) ++p;
+        }
+        return true;
+    }
+    bool object(Fields &out, unsigned depth) {
+        if (depth > 8 || !take('{')) return false;
+        ws(); if (p < s.size() && s[p] == '}') { ++p; return true; }
+        do {
+            std::string key;
+            if (!text(key) || out.count(key) || !take(':')) return false;
+            ws(); size_t begin = p;
+            if (!value(depth)) return false;
+            out[key] = s.substr(begin, p - begin);
+            ws(); if (p < s.size() && s[p] == '}') { ++p; return true; }
+        } while (take(','));
+        return false;
+    }
+public:
+    explicit Reader(const std::string &input) : s(input), p(0) {}
+    bool read(Fields &out) { out.clear(); if (!object(out, 0)) return false; ws(); return p == s.size(); }
+};
+inline bool read(const std::string &s, Fields &out) { return Reader(s).read(out); }
+inline std::string string(const Fields &f, const char *key) {
+    Fields::const_iterator i = f.find(key);
+    if (i == f.end() || i->second.size() < 2 || i->second.front() != '"' || i->second.back() != '"') return "";
+    return i->second.substr(1, i->second.size() - 2);
+}
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_term(int) { g_stop = 1; }
@@ -113,6 +184,115 @@ static std::string json_escape(const std::string &s) {
     return o;
 }
 
+// ---- radio identity (ping "radio_id") -----------------------------------------
+
+// Read once at startup (main); empty = identity unavailable, so ping omits radio_id.
+static std::string g_radio_id;
+
+// false = directory entry absent. Existing symlinks/special/unreadable files are
+// unusable, never absent. O_NOFOLLOW and inode comparison also reject read races.
+static bool read_small_file(const std::string &path, std::string &out) {
+    out.clear();
+    struct stat entry;
+    if (lstat(path.c_str(), &entry) != 0) return errno != ENOENT;
+    if (!S_ISREG(entry.st_mode)) return true;
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return true;
+    struct stat st;
+    char b[4097];
+    size_t n = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_dev == entry.st_dev && st.st_ino == entry.st_ino) {
+        while (n < sizeof b) {
+            ssize_t r = read(fd, b + n, sizeof b - n);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) { n = sizeof b; break; }          // read error: unusable
+            if (r == 0) break;
+            n += (size_t)r;
+        }
+        if (n < sizeof b) out.assign(b, n);
+    }
+    close(fd);
+    return true;
+}
+
+static std::string trim_ws(const std::string &s) {
+    const char *ws = " \t\r\n\v\f";
+    size_t b = s.find_first_not_of(ws);
+    if (b == std::string::npos) return "";
+    return s.substr(b, s.find_last_not_of(ws) - b + 1);
+}
+
+// 1..64 printable ASCII, no quote/backslash: safe in JSON and in any client UI.
+static bool radio_id_ok(const std::string &id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        unsigned char c = (unsigned char)id[i];
+        if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') return false;
+    }
+    return true;
+}
+
+static bool new_stream_generation(std::string &token);   // 128-bit /dev/urandom hex
+
+// Publish a complete, fsynced inode with link(): unlike rename(), an existing
+// final directory entry (including a dangling symlink) can never be replaced.
+// 1 = created, 0 = another entry won (caller must re-read), -1 = I/O failure.
+static int write_id_atomically(const std::string &dir, const std::string &path,
+                               const std::string &id) {
+    // The 128-bit random candidate id makes each attempt's staging name unique.
+    // O_EXCL refuses every pre-existing object without opening it (even a FIFO).
+    std::string tmp = path + ".tmp." + id;
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    std::string data = id + "\n";
+    size_t n = 0;
+    while (n < data.size()) {
+        ssize_t w = write(fd, data.data() + n, data.size() - n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        n += (size_t)w;
+    }
+    bool ok = n == data.size() && fchmod(fd, 0644) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok) { unlink(tmp.c_str()); return -1; }
+    int published = link(tmp.c_str(), path.c_str());
+    int error = errno;
+    if (unlink(tmp.c_str()) != 0) return -1;
+    if (published != 0) return error == EEXIST ? 0 : -1;
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dfd < 0) return -1;
+    bool durable = fsync(dfd) == 0;
+    if (close(dfd) != 0) durable = false;
+    // Keep the complete published file on a durability failure, but report failure
+    // so main logs identity unavailable and this lifetime's ping omits radio_id.
+    return durable ? 1 : -1;
+}
+
+// Identity for ping (PROTOCOL.md section 5): serial_path if it holds a usable id, else
+// id_path, created once with a random 128-bit hex id. "" = unavailable (ping omits it).
+static std::string load_radio_id(const std::string &serial_path, const std::string &id_path) {
+    std::string raw;
+    if (read_small_file(serial_path, raw) && radio_id_ok(trim_ws(raw))) return trim_ws(raw);
+    if (read_small_file(id_path, raw)) {
+        // An existing but unusable radio-id is left alone (never silently re-identify).
+        std::string id = trim_ws(raw);
+        return radio_id_ok(id) ? id : "";
+    }
+    size_t slash = id_path.rfind('/');
+    std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : id_path.substr(0, slash));
+    if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) return "";
+    std::string id;
+    if (!new_stream_generation(id)) return "";
+    int result = write_id_atomically(dir, id_path, id);
+    if (result == 1) return id;
+    if (result == 0 && read_small_file(id_path, raw)) {
+        id = trim_ws(raw);
+        if (radio_id_ok(id)) return id;
+    }
+    return "";
+}
+
 // ---- replies ---------------------------------------------------------------
 
 static void send_one(void *sock, const std::string &s) {
@@ -145,9 +325,12 @@ static void send_ping(void *sock) {
     snprintf(b, sizeof b,
              "{\"pong\":true,\"api\":\"%s\",\"schema\":\"dsn.health/1\",\"t_unix\":%.3f,"
              "\"caps\":[\"held_arm\",\"zero_copy\",\"start_check\",\"stream\",\"tx\","
-             "\"tdd_status\"],\"max_block_size\":%lld}",
+             "\"tdd_status\",\"stream_release\",\"radio_id\"],\"max_block_size\":%lld",
              API, now_unix(), capture_block_cap());
-    send_one(sock, b);
+    std::string r = b;
+    if (!g_radio_id.empty()) r += ",\"radio_id\":\"" + json_escape(g_radio_id) + "\"";
+    r += "}";
+    send_one(sock, r);
 }
 
 static void send_tdd_status(void *sock) {
@@ -295,14 +478,75 @@ static bool endpoint_ok(const std::string &e) {
     return e.compare(0, 6, "tcp://") == 0;
 }
 
+// Owned only by the REP dispatch thread. A fresh random token prevents ABA both
+// on same-receiver restarts and across daemon lifetimes. Empty before first start.
+static std::string g_stream_generation;
+static bool new_stream_generation(std::string &token) {
+    unsigned char bytes[16];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t n = 0;
+    while (n < sizeof bytes) {
+        ssize_t r = read(fd, bytes + n, sizeof bytes - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); return false; }
+        n += (size_t)r;
+    }
+    close(fd);
+    token.clear();
+    const char *hex = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof bytes; ++i) {
+        token += hex[bytes[i] >> 4]; token += hex[bytes[i] & 15];
+    }
+    return true;
+}
+
 static void send_stream(void *sock, bool ok, const char *status) {
     std::string r = ok ? "{\"ok\":true" : "{\"ok\":false";
     r += ",\"api\":\"";
     r += API;
     r += "\",\"stream\":";
     r += status;
-    r += "}";
+    r += ",\"stream_generation\":\"" + g_stream_generation + "\"}";
     send_one(sock, r);
+}
+
+// This compiled stream_core exposes plain RX only. Accept its exact known status
+// schema (optionally an explicit dechirp:false), never infer plain RX from an
+// arbitrary status with the dechirp field missing. Future modes fail closed.
+static bool plain_rx_status(const char *status, const std::string &receiver) {
+    release_json::Fields f;
+    if (!release_json::read(status, f)) return false;
+    const char *keys[] = {"state", "connect", "sample_rate_hz", "center_freq_hz",
+        "channels", "block_samples", "blocks_queued", "ticks_per_sample", "epoch",
+        "epochs", "epoch_t0_s", "blocks", "seconds", "MBps", "lag_ms", "max_lag_ms",
+        "xo_locked_at_start", "ensm_was", "ended", "error"};
+    for (const char *key : keys) if (!f.count(key)) return false;
+    if (f.count("dechirp") && f["dechirp"] != "false") return false;
+    if (f.size() != sizeof keys / sizeof keys[0] + f.count("dechirp")) return false;
+    std::string state = release_json::string(f, "state");
+    if ((state != "streaming" && state != "arming") ||
+        release_json::string(f, "connect") != receiver ||
+        (f["channels"] != "1" && f["channels"] != "2")) return false;
+    // Known core numeric fields must remain numeric, not null/string/bool/object.
+    for (size_t i = 2; i < 16; ++i) {
+        char c = f[keys[i]][0];
+        if (!(c == '-' || (c >= '0' && c <= '9'))) return false;
+    }
+    if (f["xo_locked_at_start"] != "true" && f["xo_locked_at_start"] != "false") return false;
+    if (f["ensm_was"][0] != '"' || f["error"][0] != '"') return false;
+    release_json::Fields ended;
+    if (!release_json::read(f["ended"], ended) || ended.size() != 6) return false;
+    for (const char *key : {"overflow", "lag", "send", "refill", "arm", "no_edge"}) {
+        if (!ended.count(key) || ended[key].empty() ||
+            ended[key][0] < '0' || ended[key][0] > '9') return false;
+    }
+    return true;
+}
+
+static void send_stream_error(void *sock, const std::string &message) {
+    send_one(sock, "{\"error\":\"" + json_escape(message) + "\",\"api\":\"" + API +
+        "\",\"stream_generation\":\"" + g_stream_generation + "\"}");
 }
 
 static void handle_stream(void *sock, void *zctx, const std::string &op, const std::string &body) {
@@ -317,18 +561,46 @@ static void handle_stream(void *sock, void *zctx, const std::string &op, const s
         send_stream(sock, rc == 0, st);
         return;
     }
+    if (op == "stream_release") {
+        release_json::Fields request;
+        if (!release_json::read(body, request) || request.size() != 3 ||
+            release_json::string(request, "op") != "stream_release") {
+            send_stream_error(sock, "invalid stream_release request"); return;
+        }
+        std::string ep = release_json::string(request, "connect");
+        std::string gen = release_json::string(request, "generation");
+        stream_status(st, sizeof st);
+        // tx_status clears DAC underflow bits while TX runs. Use the existing
+        // side-effect-free snapshot first, so even refusal never writes TX/RF.
+        // Only this REP thread can tx_start/load; the RX worker only reads TX.
+        uint32_t live_after; int latency; uint64_t length, hash; unsigned tx_gen;
+        if (tx_start_info(&live_after, &latency, &length, &hash, &tx_gen)) {
+            send_stream_error(sock, "stream_release refused: cyclic TX running"); return;
+        }
+        char tx[512] = "";
+        tx_status(tx, sizeof tx);
+        release_json::Fields tx_fields;
+        if (!endpoint_ok(ep) || gen.empty() || gen != g_stream_generation ||
+            !stream_running() || !plain_rx_status(st, ep) ||
+            !release_json::read(tx, tx_fields) || tx_fields["running"] != "false") {
+            send_stream_error(sock, "stream_release precondition failed"); return;
+        }
+        int rc = stream_stop(st, sizeof st);
+        send_stream(sock, rc == 0, st);
+        return;
+    }
     stream_req_t req;                   // stream_start
     memset(&req, 0, sizeof req);
     std::string ep = jstr(body, "connect");
     if (!endpoint_ok(ep)) {
-        send_error(sock, "stream_start needs \"connect\": \"tcp://HOST:PORT\"");
+        send_stream_error(sock, "stream_start needs \"connect\": \"tcp://HOST:PORT\"");
         return;
     }
     snprintf(req.connect, sizeof req.connect, "%s", ep.c_str());
     double v;
-    if (!jnum(body, "freq_hz", &v))        { send_error(sock, "missing freq_hz"); return; }
+    if (!jnum(body, "freq_hz", &v))        { send_stream_error(sock, "missing freq_hz"); return; }
     req.freq_hz = (long long)v;
-    if (!jnum(body, "sample_rate_hz", &v)) { send_error(sock, "missing sample_rate_hz"); return; }
+    if (!jnum(body, "sample_rate_hz", &v)) { send_stream_error(sock, "missing sample_rate_hz"); return; }
     req.rate_hz = (long long)v;
     if (jnum(body, "gain_db", &v)) { req.gain_db = v; req.have_gain = 1; }
     req.channels = jnum(body, "channels", &v) ? (int)v : 1;
@@ -338,21 +610,26 @@ static void handle_stream(void *sock, void *zctx, const std::string &op, const s
     if (txr > 0 && (txr > req.rate_hz + 2 || txr < req.rate_hz - 2)) {   // RX and TX share the rate
         char m[160];
         snprintf(m, sizeof m, "TX is loaded at %lld S/s: stream at the same rate (or tx_stop first)", txr);
-        send_error(sock, m);
+        send_stream_error(sock, m);
         return;
     }
     if (g_unsent_fd[0] >= 0) {          // a capture reply's buffer still held by zmq
         if (!finish_send(&g_unsent, g_unsent_fd, 5000)) {
-            send_error(sock, "previous capture's IQ is still being sent");
+            send_stream_error(sock, "previous capture's IQ is still being sent");
             return;
         }
         g_unsent_fd[0] = g_unsent_fd[1] = -1;
     }
     char err[256] = "";
+    std::string generation;
+    if (!new_stream_generation(generation)) {
+        send_stream_error(sock, "stream generation entropy unavailable"); return;
+    }
     if (stream_start(zctx, &req, err, sizeof err) != 0) {
-        send_error(sock, std::string("stream_start: ") + err);
+        send_stream_error(sock, std::string("stream_start: ") + err);
         return;
     }
+    g_stream_generation = generation;
     stream_status(st, sizeof st);
     send_stream(sock, true, st);
 }
@@ -420,12 +697,16 @@ static void handle_tx(void *sock, const std::string &op, const std::string &body
 int main(int argc, char **argv) {
     std::string bind_ip = "0.0.0.0";
     int port = 5562;
+    std::string serial_file = "/mnt/jffs2/serial.txt";
+    std::string radio_id_file = "/mnt/jffs2/dsn-control/radio-id";
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bind" && i + 1 < argc) bind_ip = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
+        else if (a == "--serial-file" && i + 1 < argc) serial_file = argv[++i];
+        else if (a == "--radio-id-file" && i + 1 < argc) radio_id_file = argv[++i];
         else if (a == "-h" || a == "--help") {
-            printf("usage: pluto_ctld [--bind IP] [--port N]\n");
+            printf("usage: pluto_ctld [--bind IP] [--port N] [--serial-file PATH] [--radio-id-file PATH]\n");
             return 0;
         }
     }
@@ -449,6 +730,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "pluto_ctld: REP %s (capture-control)\n", ep.c_str());
+
+    g_radio_id = load_radio_id(serial_file, radio_id_file);   // once; "" => ping omits it
+    if (g_radio_id.empty()) fprintf(stderr, "pluto_ctld: radio_id unavailable\n");
+    else fprintf(stderr, "pluto_ctld: radio_id %s\n", g_radio_id.c_str());
 
     while (!g_stop) {
         zmq_msg_t m;
@@ -493,7 +778,8 @@ int main(int argc, char **argv) {
             send_tdd_status(rep);
         } else if (op == "capture") {
             handle_capture(rep, body);
-        } else if (op == "stream_start" || op == "stream_stop" || op == "stream_status") {
+        } else if (op == "stream_start" || op == "stream_stop" || op == "stream_status" ||
+                   op == "stream_release") {
             handle_stream(rep, ctx, op, body);
         } else if (op == "tx_load" || op == "tx_start" || op == "tx_stop" || op == "tx_status") {
             handle_tx(rep, op, body, payload);
