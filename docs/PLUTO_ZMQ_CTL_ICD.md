@@ -67,6 +67,10 @@ Request: `ping` (or `{"op":"ping"}`). Reply (1 frame):
   - `start_check` — `ctl:start_check_ms` / `ctl:start_edge_latched` are in the meta.
   - `stream`, `tx` — §7b and §7c.
   - `tdd_status` — §7d.
+  - `stream_release` — conditional stream handoff (§7b).
+  - `radio_id` — the daemon supports stable radio identity. The top-level
+    `radio_id` field is present only when a stable identity is available. DSN
+    Auto uses that field to verify that LAN and phone paths reach the same SDR.
 - `max_block_size` (bytes, absent on older builds) — the kernel's DMA block cap now;
   `samples × 4` must fit in it.
 
@@ -327,9 +331,20 @@ bad request. The reply takes up to the retune time plus ~1–2 s, and at most 15
 a capture leaves it (channel 1 HIGH, PPS window off) and answers with the final status.
 `stream_status` answers at any time.
 
+**DSN stream handoff.** `ping` advertises `stream_release` for conditional
+cleanup. The `stream` object from a successful `stream_start` or an active
+`stream_status` carries an opaque `stream_generation`. A client releases only
+the stream it observed, using
+`{"op":"stream_release","connect":"tcp://HOST:PORT","generation":"TOKEN"}`.
+The daemon compares the receiver and generation in the same dispatch that stops
+the stream. Missing or stale ownership, dechirp, and running or unknown cyclic
+TX state are refused. Do not fall back to `stream_stop` after a refusal or
+when the capability is absent; `stream_stop` remains unconditional for legacy
+callers.
+
 The status object holds:
 - **state:** `idle|arming|streaming|failed`;
-- **stream:** `connect`, `sample_rate_hz` and `center_freq_hz` as read back, `channels`,
+- **stream:** `connect`, `stream_generation` (when available), `sample_rate_hz` and `center_freq_hz` as read back, `channels`,
   `block_samples`, `blocks_queued`, `ticks_per_sample`;
 - **counters:** `epoch`, `epochs`, `epoch_t0_s`, `blocks`, `seconds`, `MBps`, `lag_ms`,
   `max_lag_ms`, `xo_locked_at_start`;

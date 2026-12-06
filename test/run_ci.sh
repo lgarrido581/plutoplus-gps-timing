@@ -54,6 +54,9 @@ step "unit/model tests"
 [ -f hdl/pps_counter/test_tdd_window_model.py ] && command -v python3 >/dev/null 2>&1 && \
     { python3 hdl/pps_counter/test_tdd_window_model.py || bad "test_tdd_window_model"; }
 
+step "DSN control daemon regressions (no hardware)"
+sh test/check_dsn_control.sh || bad "check_dsn_control"
+
 step "frm image integrity (if a built artifact is present)"
 if command -v mkimage >/dev/null 2>&1 || command -v dumpimage >/dev/null 2>&1; then
     _found=0

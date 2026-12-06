@@ -31,6 +31,16 @@ picks it up automatically:
 bash docker-run.sh        # -> output/pluto.frm  (no Vivado needed)
 ```
 
+## Direct Android USB Ethernet (optional, Fishball)
+
+On Fishball firmware that exposes the `usb_ethernet_mode` boot setting, select
+`ecm` for the USB Ethernet gadget when using the DSN Mobile Frontend over the USB
+data/OTG port. This is a per-board setup choice, not a firmware default change.
+Verify Android's USB Ethernet link separately from DSN pairing and radio timing.
+
+Run `sh test/check_dsn_control.sh` from the repository with a C++ compiler and
+libzmq development headers to exercise identity and stream handoff without a radio.
+
 ## Test on a running radio (no reflash)
 
 ```sh
