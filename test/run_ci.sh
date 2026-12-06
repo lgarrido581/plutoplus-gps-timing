@@ -9,8 +9,15 @@ rc=0
 step() { printf '\n=== %s ===\n' "$1"; }
 bad()  { echo "FAIL: $1"; rc=1; }
 
-step "shell syntax (sh -n)"
-for f in $(git ls-files '*.sh'); do sh -n "$f" || bad "sh -n $f"; done
+step "shell syntax (declared interpreter)"
+for f in $(git ls-files '*.sh'); do
+    IFS= read -r shebang < "$f" || :
+    case "$shebang" in
+        '#!/bin/bash'|'#!/usr/bin/bash'|'#!/usr/bin/env bash') parser=bash ;;
+        *) parser=sh ;;
+    esac
+    "$parser" -n "$f" || bad "$parser -n $f"
+done
 command -v shellcheck >/dev/null 2>&1 && \
     { shellcheck -S warning $(git ls-files '*.sh') || bad "shellcheck"; } || \
     echo "  (shellcheck not installed -- skipped)"
