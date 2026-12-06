@@ -13,8 +13,8 @@ step "shell syntax (declared interpreter)"
 for f in $(git ls-files '*.sh'); do
     IFS= read -r shebang < "$f" || :
     case "$shebang" in
-        '#!/bin/bash'|'#!/usr/bin/bash'|'#!/usr/bin/env bash') parser=bash ;;
-        *) parser=sh ;;
+        '#!/bin/bash'|'#!/usr/bin/bash'|'#!/usr/bin/env bash') parser='bash' ;;
+        *) parser='sh' ;;
     esac
     "$parser" -n "$f" || bad "$parser -n $f"
 done
