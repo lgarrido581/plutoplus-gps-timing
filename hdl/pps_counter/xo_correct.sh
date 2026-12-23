@@ -147,7 +147,12 @@ write_state() {  # $1=state  $2=holdover_elapsed_s
     prev_state="$1"
 }
 
-[ "$(devmem $STATUS 32)" = "0x00000001" ] || { log "ERROR: PPS latch not present (STATUS != 1); verify the PPS input and FPGA timing build"; exit 1; }
+# STATUS bit0 = pps_present; bit1 may mirror pps_src on dual-PPS mux builds (0x3).
+_st=$(devmem $STATUS 32)
+[ "$(( $(printf '%d' "$_st" 2>/dev/null || echo 0) & 1 ))" = "1" ] || {
+  log "ERROR: PPS latch not present (STATUS=$_st bit0=0); verify the PPS input and FPGA timing build"
+  exit 1
+}
 
 ps=""
 avg_delta() {  # median of AVG in-range latched deltas; skip missed-edge outliers.

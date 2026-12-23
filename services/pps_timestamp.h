@@ -11,7 +11,8 @@
  * calibrating).
  *
  * Register map (AXI4-Lite base 0x7C460000, see hdl/pps_counter/pps_counter.v):
- *   0x08 STATUS     bit0 pps_present
+ *   0x04 CTRL       bit0 enable, bit1 clear, bit2 pps_src (0=pps_in, 1=pps_in_alt)
+ *   0x08 STATUS     bit0 pps_present, bit1 pps_src mirror
  *   0x0C LIVE_COUNT free-running cnt_clk counter (read anytime)
  *   0x10 PPS_COUNT  counter latched at the last PPS rising edge
  *   0x14 PPS_DELTA  counts in the last GPS second (== live cnt_clk Hz)
