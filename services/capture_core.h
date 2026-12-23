@@ -76,6 +76,10 @@ struct iio_channel;
  * rate read back. */
 long long capture_set_rate(struct iio_channel *p_rx, long long rate_hz);
 
+/* Open a short-lived local IIO context, optionally write RX sample rate (set_hz > 0),
+ * then return the rate read back. -1 on failure (err filled when err/errlen set). */
+long long capture_rx_sample_rate(long long set_hz, char *err, size_t errlen);
+
 /* The RX-DMA gate, for the stream (stream_core.c). capture_gate_hold: axi_tdd parked if it
  * was running, then off with channel 1 latched LOW, so pps_counter's window owns the gate
  * (0 ok, -1 no axi_tdd, -2 would not park). capture_gate_open: channel 1 held HIGH (as

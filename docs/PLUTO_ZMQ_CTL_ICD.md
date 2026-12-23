@@ -72,7 +72,7 @@ GPS/PPS/LO trust gate reads telemetry independently.
 Request: `ping` (or `{"op":"ping"}`). Reply (1 frame):
 ```json
 { "pong": true, "api": "dsn.pluto_zmq.ctl/1", "schema": "dsn.health/1", "t_unix": 1782523200.123,
-  "caps": ["held_arm", "zero_copy", "start_check", "stream", "tx", "tdd_status"],
+  "caps": ["held_arm", "zero_copy", "start_check", "stream", "tx", "tdd_status", "xo_status", "rx_port"],
   "max_block_size": 134217728 }
 ```
 - `pong` = boolean `true`. `api` starts with `"dsn.pluto_zmq"` (exactly
@@ -87,6 +87,8 @@ Request: `ping` (or `{"op":"ping"}`). Reply (1 frame):
   - `start_check` — `ctl:start_check_ms` / `ctl:start_edge_latched` are in the meta.
   - `stream`, `tx` — §7b and §7c.
   - `tdd_status` — §7d.
+  - `xo_status` — §7e.
+  - `rx_port` — §7b: `stream_start` may set `rx_port: 2` with `channels: 1` to send RX2 only.
 - `max_block_size` (bytes, absent on older builds) — the kernel's DMA block cap now;
   `samples × 4` must fit in it.
 
@@ -329,9 +331,12 @@ limitation, not a daemon bug, and it cannot be papered over server-side.
 
 ## 7b. Continuous stream — `stream_start` / `stream_stop` / `stream_status`
 
-Advertised by `"stream"` in `ping`'s `caps`. A stream sends RX0 (and RX1 with
-`channels: 2`, 2R2T mode) continuously to a receiver: one ZMQ PUSH message per DMA
-block, in the format of `services/iqwire.h`.
+Advertised by `"stream"` in `ping`'s `caps`. A stream sends one RX input, or both
+with `channels: 2` (2R2T mode), continuously to a receiver: one ZMQ PUSH message per
+DMA block, in the format of `services/iqwire.h`. `channels: 1` (the default) sends
+RX1. With `"rx_port"` in `caps`, `channels: 1` and `rx_port: 2` sends RX2 only: the
+DMA enables `voltage2`/`voltage3`, iqwire `channels` stays 1, and the wire rate is
+one channel. The radio must still be in 2R2T; RX1 is omitted from the buffer.
 - **Message:** a 64-byte header plus 24-byte markers, then the ci16 samples, sent
   zero-copy.
 - **Receiver:** the host binds a PULL socket; the radio connects to it. The reference
@@ -346,7 +351,7 @@ measured per second by the PPS markers instead.
 
 ```json
 {"op":"stream_start","connect":"tcp://192.0.2.20:5563","freq_hz":94700000,
- "sample_rate_hz":5000000,"gain_db":40,"channels":1,"block_ms":100,"blocks":8}
+ "sample_rate_hz":5000000,"gain_db":40,"channels":1,"rx_port":1,"block_ms":100,"blocks":8}
 ```
 | field | default | meaning |
 |---|---|---|
@@ -354,6 +359,7 @@ measured per second by the PPS markers instead.
 | `freq_hz`, `sample_rate_hz` | — | LO and per-channel rate (required) |
 | `gain_db` | AGC | manual RX gain; omitted ⇒ `slow_attack` |
 | `channels` | 1 | 1, or 2 (2R2T only) |
+| `rx_port` | 1 | 1 or 2. With `channels: 1`, `2` streams RX2 only (needs `"rx_port"` in `caps` and 2R2T). `channels: 2` always sends both inputs |
 | `block_ms` | 100 | DMA block length, 10–300 ms (rounded down to 1024 samples) |
 | `blocks` | 8 | kernel blocks queued, 2–32: how long the send may stall without loss |
 
@@ -376,7 +382,8 @@ With no stream running it answers `{"ok":false,…,"stream":{…}}` (no `"error"
 The status object holds:
 - **state:** `idle|arming|streaming|failed`;
 - **stream:** `connect`, `sample_rate_hz` and `center_freq_hz` as read back, `channels`,
-  `block_samples`, `blocks_queued`, `ticks_per_sample`;
+  `rx_port` (1 or 2; 1 when `channels` is 2), `block_samples`, `blocks_queued`,
+  `ticks_per_sample`;
 - **counters:** `epoch`, `epochs`, `epoch_t0_s`, `blocks`, `seconds`, `MBps`, `lag_ms`,
   `max_lag_ms`, `xo_locked_at_start`;
 - **radio:** `ensm_was`, the AD9361 `ensm_mode` found when the stream started (`fdd`
@@ -508,6 +515,29 @@ Request `tdd_status` (or `{"op":"tdd_status"}`). Reply, one frame:
   now. −1 means none since `pluto_ctld` started.
 - **Other clients:** a client that toggles `enable` itself makes `latched` stale. The
   example above is the idle state `pluto_ctld` leaves, with RX and TX gates both HIGH.
+
+## 7e. Sample-clock discipline — `xo_status`
+
+Advertised by `"xo_status"` in `ping`'s `caps`. Hosts poll this instead of SSH/`cat`
+`/run/xo_state`. While a stream holds `/tmp/pluto_ctld.capturing`, `xo_correct` will not
+re-lock after a rate change — set the stream rate and wait for `LOCKED` *before*
+`stream_start`.
+
+Request `{"op":"xo_status"}` or `{"op":"xo_status","sample_rate_hz":3072000}`. When
+`sample_rate_hz` is present and the radio is **not** streaming, the daemon clears a stale
+capture lock (if any), writes the AD9361 RX sample rate, then reports status. Setting the
+rate while streaming returns `{"error":...}`.
+
+Reply, one frame:
+```json
+{"ok":true,"api":"dsn.pluto_zmq.ctl/1","xo":{
+ "state":"LOCKED","locked":true,"holdover_s":0,"nominal":30720000,
+ "sample_rate_hz":3072000,"raw":"state=LOCKED holdover_s=0 xo=... nominal=30720000 ..."}}
+```
+- `state` / `locked` / `nominal` / `holdover_s` come from `xo_correct`'s state file
+  (`null` / `locked:false` if the file is missing).
+- `sample_rate_hz` is the live IIO RX rate (after an optional write).
+- Trust iqwire `XO_LOCKED` for mid-stream updates; use `xo_status` for pre-stream wait.
 
 ## 8. Security
 

@@ -161,11 +161,14 @@ static int setup(sess_t *s, const stream_req_t *r, char *err, size_t el) {
     struct iio_channel *p_lo = phy ? iio_device_find_channel(phy, "altvoltage0", true) : NULL;
     const char *names[4] = { "voltage0", "voltage1", "voltage2", "voltage3" };
     struct iio_channel *ch[4] = { NULL, NULL, NULL, NULL };
-    for (int i = 0; i < 2 * r->channels && s->rx; i++)
+    int rx_port = r->rx_port == 2 ? 2 : 1;
+    int need_rx2 = (r->channels == 2) || (rx_port == 2);
+    for (int i = 0; i < (need_rx2 ? 4 : 2) && s->rx; i++)
         ch[i] = iio_device_find_channel(s->rx, names[i], false);
     if (!p_rx || !p_lo || !ch[0] || !ch[1]) { snprintf(err, el, "ad9361 devices/channels not found"); return -1; }
-    if (r->channels == 2 && (!ch[2] || !ch[3] || !p_rx1)) {
-        snprintf(err, el, "channels=2 needs the 2R2T mode (no RX2 here)");
+    if (need_rx2 && (!ch[2] || !ch[3] || !p_rx1)) {
+        snprintf(err, el, "%s needs the 2R2T mode (no RX2 here)",
+                 r->channels == 2 ? "channels=2" : "rx_port=2");
         return -1;
     }
     s->have_pps = pps_ts_init(&s->pps, 0.0) == 0;
@@ -189,10 +192,15 @@ static int setup(sess_t *s, const stream_req_t *r, char *err, size_t el) {
         return -1;
     }
 
-    /* tune once: a rate or LO write disturbs the sample clock for that second */
+    /* tune once: a rate or LO write disturbs the sample clock for that second.
+     * Rate lives on phy voltage0 for both inputs. Gain/bandwidth are per RX:
+     * voltage0 = RX1, voltage1 = RX2. channels=2 tunes both; rx_port=2 tunes RX2. */
     struct iio_channel *prx[2] = { p_rx, p_rx1 };
     capture_set_rate(p_rx, r->rate_hz);
-    for (int c = 0; c < r->channels; c++) {
+    int tune0 = (r->channels == 2) || (rx_port == 1);
+    int tune1 = (r->channels == 2) || (rx_port == 2);
+    for (int c = 0; c < 2; c++) {
+        if ((c == 0 && !tune0) || (c == 1 && !tune1) || !prx[c]) continue;
         iio_channel_attr_write_longlong(prx[c], "rf_bandwidth", r->rate_hz);
         if (r->have_gain) {
             iio_channel_attr_write(prx[c], "gain_control_mode", "manual");
@@ -211,7 +219,19 @@ static int setup(sess_t *s, const stream_req_t *r, char *err, size_t el) {
     iio_channel_attr_read_longlong(p_lo, "frequency", &fc);
     s->pps.nominal_cnt_hz = (double)mult * (double)fs;   /* the latch's plausibility check */
     s->pps.cnt_tol = 0.001;
-    for (int i = 0; i < 2 * r->channels; i++) iio_channel_enable(ch[i]);
+    /* Fresh local context starts with scan elements off. Enable only the pair(s)
+     * that should land in the DMA buffer: RX1, RX2, or both. */
+    for (int i = 0; i < 4; i++)
+        if (ch[i]) iio_channel_disable(ch[i]);
+    if (r->channels == 2) {
+        for (int i = 0; i < 4; i++) iio_channel_enable(ch[i]);
+    } else if (rx_port == 2) {
+        iio_channel_enable(ch[2]);
+        iio_channel_enable(ch[3]);
+    } else {
+        iio_channel_enable(ch[0]);
+        iio_channel_enable(ch[1]);
+    }
     s->gain_mdb = r->have_gain ? (int64_t)llround(r->gain_db * 1000.0) : -1;
 
     s->frame_len = (long long)mult * r->rate_hz;
@@ -424,6 +444,9 @@ static int run_epoch(sess_t *s, const stream_req_t *r, unsigned epoch, uint32_t 
         h->seq = (*seq)++;
         h->flags = (last ? IQW_F_LAST : 0);
         if (k == 0) {
+            /* Refresh each epoch so readers see live discipline state, not only
+             * whatever xo_correct reported at stream_start. */
+            g.xo_locked = xo_locked();
             h->flags |= IQW_F_EPOCH_START | (g.xo_locked ? IQW_F_XO_LOCKED : 0);
             if (prev_end == END_OVERFLOW || prev_end == END_LAG || prev_end == END_SEND ||
                 prev_end == END_REFILL)
@@ -558,9 +581,11 @@ int stream_start(void *zctx, const stream_req_t *req, char *err, size_t errlen) 
     if (g.thread_live) { snprintf(err, errlen, "already streaming"); return -1; }
     if (!req->connect[0] || req->rate_hz <= 0 || req->freq_hz <= 0 ||
         (req->channels != 1 && req->channels != 2) || req->block_ms < 10 ||
-        req->block_ms > 300 || req->nblocks < 2 || req->nblocks > 32) {
+        req->block_ms > 300 || req->nblocks < 2 || req->nblocks > 32 ||
+        (req->rx_port != 0 && req->rx_port != 1 && req->rx_port != 2) ||
+        (req->channels == 2 && req->rx_port == 2)) {
         snprintf(err, errlen, "bad stream request (connect, freq_hz, sample_rate_hz; "
-                 "channels 1|2, block_ms 10..300, blocks 2..32)");
+                 "channels 1|2, rx_port 1|2 with channels=1, block_ms 10..300, blocks 2..32)");
         return -1;
     }
     pthread_mutex_lock(&g.mu);
@@ -619,13 +644,14 @@ void stream_status(char *json, size_t len) {
     double secs = g.fs > 0 ? (double)g.samples / g.fs : 0.0;
     snprintf(json, len,
         "{\"state\":\"%s\",\"connect\":\"%s\",\"sample_rate_hz\":%.0f,\"center_freq_hz\":%.0f,"
-        "\"channels\":%d,\"block_samples\":%d,\"blocks_queued\":%d,\"ticks_per_sample\":%d,"
+        "\"channels\":%d,\"rx_port\":%d,\"block_samples\":%d,\"blocks_queued\":%d,\"ticks_per_sample\":%d,"
         "\"epoch\":%u,\"epochs\":%llu,\"epoch_t0_s\":%lld,\"blocks\":%llu,\"seconds\":%.3f,"
         "\"MBps\":%.2f,\"lag_ms\":%.1f,\"max_lag_ms\":%.1f,\"xo_locked_at_start\":%s,"
         "\"ensm_was\":\"%s\","
         "\"ended\":{\"overflow\":%llu,\"lag\":%llu,\"send\":%llu,\"refill\":%llu,\"arm\":%llu,"
         "\"no_edge\":%llu},\"error\":\"%s\"}",
-        STATE_NAME[g.state], c, g.fs, g.fc, g.req.channels, g.block_samples,
+        STATE_NAME[g.state], c, g.fs, g.fc, g.req.channels,
+        g.req.channels == 2 ? 1 : (g.req.rx_port == 2 ? 2 : 1), g.block_samples,
         g.req.nblocks, g.mult, g.epoch, g.epochs, g.epoch_sec, g.blocks, secs,
         up > 0 ? (double)g.bytes / up / 1e6 : 0.0, g.lag_s * 1e3, g.max_lag_s * 1e3,
         g.xo_locked ? "true" : "false", g.ensm_was[0] ? g.ensm_was : "unknown",

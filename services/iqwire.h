@@ -31,7 +31,7 @@
 /* iqw_hdr.flags */
 #define IQW_F_EPOCH_START (1u << 0)  /* first block of an epoch (sample0 == 0)          */
 #define IQW_F_OVERFLOW    (1u << 1)  /* the previous epoch ended in lost samples         */
-#define IQW_F_XO_LOCKED   (1u << 2)  /* the radio's clock discipline was LOCKED at start */
+#define IQW_F_XO_LOCKED   (1u << 2)  /* xo_correct state=LOCKED at this epoch start */
 #define IQW_F_LAST        (1u << 3)  /* last block: the stream is stopping               */
 
 /* iqw_hdr.format */

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased — stream RX2, `xo_status`, LibreSDR TDD restore
+
+Services / rootfs: no bitstream change.
+
+### pluto_ctld
+
+- Optional `stream_start` field `rx_port` (1 default, or 2). With `channels: 1` and
+  `rx_port: 2`, the DMA enables only RX2 I/Q and the iqwire block stays a 1-channel
+  stream. `"rx_port"` is advertised in `ping` `caps`. `channels: 2` is unchanged.
+- New op `xo_status` (ICD §7e). Returns parsed `/run/xo_state` plus the live RX
+  sample rate. Optional `sample_rate_hz` sets the rate when not streaming, so a
+  host can wait for `LOCKED` before `stream_start`.
+- iqwire `XO_LOCKED` is re-read at each epoch start, not frozen at `stream_start`.
+- LibreSDR TDD v2 restore latches channel 1 HIGH the same way as Pluto+ TDD, so
+  `stream_start` can keep running past the first DMA blocks. Re-arm disables the
+  core first so polarity can latch LOW again for PPS-gated capture.
+
+### xo_correct start
+
+- `S70xocorrect` waits on the PPS latch only. Chrony Leap Normal needs NMEA on
+  the SDR and blocked sample-clock discipline in PPS-only setups. STATUS is
+  tested on bit0 so a later dual-PPS mux (`STATUS` `0x3`) still counts as present.
+
 ## v2.2.0 — continuous GPS-timed stream, cyclic TX, gate and rate-change fixes
 
 Services only: the FPGA bitstream is the pinned known-good `working.bit` (fpga@1 sha256
