@@ -153,6 +153,10 @@ static int configure_tdd(struct iio_context *ctx) {
      * once with ch1 off at polarity 0, so disabling it latches ch1 LOW. */
     if (!g_tdd && access(TDD_V2_PATH "/enable", F_OK) == 0) {
         g_tdd_v2 = 1;
+        /* Must disable first: restore_rx_mode leaves enable=1, and a second enable=1
+         * does not re-latch polarity (GOTCHAS). Without this, ch1 stays HIGH and the
+         * DMA starts before the PPS window → "no start edge latched". */
+        sysfs_write("enable", 0);
         sysfs_write("out_channel1_polarity", 0);
         sysfs_write("out_channel1_enable", 0);
         sysfs_write("enable", 1);
@@ -181,16 +185,19 @@ static int configure_tdd(struct iio_context *ctx) {
  * yield the RX-DMA OR to pps_counter); hold channel1 HIGH again so the OR is HIGH and the
  * RX DMA captures freely, and drop pps_counter's window so only axi_tdd gates streaming. */
 static void restore_rx_mode(long long frame_len, long long rate) {
+    (void)frame_len;
+    (void)rate;
     if (g_tdd_v2) {
-        long long flen = frame_len > 1 ? frame_len : rate;
+        /* LibreSDR TDD v2: do NOT rely on a full-open on/off window. Without an external
+         * sync the core sits ARMED and an enabled channel window drives LOW — that starved
+         * stream_start after ~2 DMA blocks (refill -110). Latch ch1 HIGH the same way as
+         * the iio-axi-tdd path: channel off + polarity 1 across enable 0→1. */
         sysfs_write("enable", 0);
-        sysfs_write("frame_length_raw", flen - 1);
-        sysfs_write("out_channel1_on_raw", 0);
-        /* One low clock at the frame boundary guarantees the next DMA-start edge. */
-        sysfs_write("out_channel1_off_raw", flen - 1);
-        sysfs_write("out_channel1_polarity", 0);
-        sysfs_write("out_channel1_enable", 1);
-        sysfs_write("enable", 1);
+        sysfs_write("out_channel1_enable", 0);
+        sysfs_write("out_channel1_polarity", 1);
+        sysfs_write("out_channel2_enable", 0);
+        sysfs_write("out_channel2_polarity", 1);
+        sysfs_write("enable", 1); /* latches polarity → OR HIGH → free-running RX */
         note_latch();
         pps_ts_disable_frame();
         return;
@@ -346,6 +353,34 @@ long long capture_set_rate(struct iio_channel *p_rx, long long rate_hz) {
     cur = rate_hz;
     iio_channel_attr_read_longlong(p_rx, "sampling_frequency", &cur);
     rate_note(cur);
+    return cur;
+}
+
+long long capture_rx_sample_rate(long long set_hz, char *err, size_t errlen) {
+    if (err && errlen) err[0] = '\0';
+    struct iio_context *ctx = iio_create_local_context();
+    if (!ctx) {
+        if (err && errlen) snprintf(err, errlen, "no local iio context");
+        return -1;
+    }
+    struct iio_device *phy = iio_context_find_device(ctx, "ad9361-phy");
+    struct iio_channel *p_rx = phy ? iio_device_find_channel(phy, "voltage0", false) : NULL;
+    if (!phy || !p_rx) {
+        iio_context_destroy(ctx);
+        if (err && errlen) snprintf(err, errlen, "ad9361-phy voltage0 not found");
+        return -1;
+    }
+    long long cur = 0;
+    if (set_hz > 0)
+        cur = capture_set_rate(p_rx, set_hz);
+    else if (iio_channel_attr_read_longlong(p_rx, "sampling_frequency", &cur) != 0) {
+        iio_context_destroy(ctx);
+        if (err && errlen) snprintf(err, errlen, "sampling_frequency read failed");
+        return -1;
+    } else {
+        rate_note(cur);
+    }
+    iio_context_destroy(ctx);
     return cur;
 }
 
