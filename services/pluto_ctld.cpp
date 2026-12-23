@@ -144,13 +144,14 @@ static void send_error(void *sock, const std::string &msg) {
 //                start marked in a running stream (iqwire TX_START / TX_HASH)
 //   tdd_status   the axi_tdd gate's registers and what this daemon last latched
 //   xo_status    /run/xo_state + live RX sample rate; optional sample_rate_hz prep
+//   rx_port      stream_start rx_port=2 with channels=1 sends RX2 only (2R2T)
 // max_block_size: the kernel's DMA block cap (bytes); samples x 4 must fit in it.
 static void send_ping(void *sock) {
-    char b[360];
+    char b[400];
     snprintf(b, sizeof b,
              "{\"pong\":true,\"api\":\"%s\",\"schema\":\"dsn.health/1\",\"t_unix\":%.3f,"
              "\"caps\":[\"held_arm\",\"zero_copy\",\"start_check\",\"stream\",\"tx\","
-             "\"tdd_status\",\"xo_status\"],\"max_block_size\":%lld}",
+             "\"tdd_status\",\"xo_status\",\"rx_port\"],\"max_block_size\":%lld}",
              API, now_unix(), capture_block_cap());
     send_one(sock, b);
 }
@@ -450,6 +451,7 @@ static void handle_stream(void *sock, void *zctx, const std::string &op, const s
     req.rate_hz = (long long)v;
     if (jnum(body, "gain_db", &v)) { req.gain_db = v; req.have_gain = 1; }
     req.channels = jnum(body, "channels", &v) ? (int)v : 1;
+    req.rx_port = jnum(body, "rx_port", &v) ? (int)v : 1;
     req.block_ms = jnum(body, "block_ms", &v) ? v : 100.0;
     req.nblocks  = jnum(body, "blocks", &v) ? (int)v : 8;
     long long txr = tx_rate();

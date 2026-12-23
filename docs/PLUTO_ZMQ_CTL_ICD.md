@@ -68,6 +68,7 @@ Request: `ping` (or `{"op":"ping"}`). Reply (1 frame):
   - `stream`, `tx` — §7b and §7c.
   - `tdd_status` — §7d.
   - `xo_status` — §7e.
+  - `rx_port` — §7b: `stream_start` may set `rx_port: 2` with `channels: 1` to send RX2 only.
 - `max_block_size` (bytes, absent on older builds) — the kernel's DMA block cap now;
   `samples × 4` must fit in it.
 
@@ -285,9 +286,12 @@ limitation, not a daemon bug, and it cannot be papered over server-side.
 
 ## 7b. Continuous stream — `stream_start` / `stream_stop` / `stream_status`
 
-Advertised by `"stream"` in `ping`'s `caps`. A stream sends RX0 (and RX1 with
-`channels: 2`, 2R2T mode) continuously to a receiver: one ZMQ PUSH message per DMA
-block, in the format of `services/iqwire.h`.
+Advertised by `"stream"` in `ping`'s `caps`. A stream sends one RX input, or both
+with `channels: 2` (2R2T mode), continuously to a receiver: one ZMQ PUSH message per
+DMA block, in the format of `services/iqwire.h`. `channels: 1` (the default) sends
+RX1. With `"rx_port"` in `caps`, `channels: 1` and `rx_port: 2` sends RX2 only: the
+DMA enables `voltage2`/`voltage3`, iqwire `channels` stays 1, and the wire rate is
+one channel. The radio must still be in 2R2T; RX1 is omitted from the buffer.
 - **Message:** a 64-byte header plus 24-byte markers, then the ci16 samples, sent
   zero-copy.
 - **Receiver:** the host binds a PULL socket; the radio connects to it. The reference
@@ -302,7 +306,7 @@ measured per second by the PPS markers instead.
 
 ```json
 {"op":"stream_start","connect":"tcp://192.168.50.20:5563","freq_hz":94700000,
- "sample_rate_hz":5000000,"gain_db":40,"channels":1,"block_ms":100,"blocks":8}
+ "sample_rate_hz":5000000,"gain_db":40,"channels":1,"rx_port":1,"block_ms":100,"blocks":8}
 ```
 | field | default | meaning |
 |---|---|---|
@@ -310,6 +314,7 @@ measured per second by the PPS markers instead.
 | `freq_hz`, `sample_rate_hz` | — | LO and per-channel rate (required) |
 | `gain_db` | AGC | manual RX gain; omitted ⇒ `slow_attack` |
 | `channels` | 1 | 1, or 2 (2R2T only) |
+| `rx_port` | 1 | 1 or 2. With `channels: 1`, `2` streams RX2 only (needs `"rx_port"` in `caps` and 2R2T). `channels: 2` always sends both inputs |
 | `block_ms` | 100 | DMA block length, 10–300 ms (rounded down to 1024 samples) |
 | `blocks` | 8 | kernel blocks queued, 2–32: how long the send may stall without loss |
 
@@ -331,7 +336,8 @@ a capture leaves it (channel 1 HIGH, PPS window off) and answers with the final 
 The status object holds:
 - **state:** `idle|arming|streaming|failed`;
 - **stream:** `connect`, `sample_rate_hz` and `center_freq_hz` as read back, `channels`,
-  `block_samples`, `blocks_queued`, `ticks_per_sample`;
+  `rx_port` (1 or 2; 1 when `channels` is 2), `block_samples`, `blocks_queued`,
+  `ticks_per_sample`;
 - **counters:** `epoch`, `epochs`, `epoch_t0_s`, `blocks`, `seconds`, `MBps`, `lag_ms`,
   `max_lag_ms`, `xo_locked_at_start`;
 - **endings:** `ended` counts epochs by reason (`overflow`, `lag`, `send`, `refill`,

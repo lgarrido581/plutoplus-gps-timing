@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.3.2 — stream RX2 without RX1
+
+Userspace / services: same bitstream as v2.3.1. `stream_start` can send one RF input.
+
+### pluto_ctld: `rx_port`
+
+- Optional `stream_start` field `rx_port` (1 default, or 2). With `channels: 1` and
+  `rx_port: 2`, the DMA enables only RX2 I/Q (`voltage2`/`voltage3`) and the iqwire
+  block is a normal 1-channel stream. `"rx_port"` is advertised in `ping` `caps` and
+  echoed in `stream_status`.
+- `channels: 2` is unchanged (both inputs). `rx_port: 2` requires 2R2T.
+- Drop-in binary: `output/libresdr-stream-dropin/pluto_ctld-v2.3.2`. Bake with
+  `scripts/bake_libresdr_stream_uramdisk.sh`, then copy `ramdisk.image.gz` and
+  `uramdisk.image.gz` to the SD FAT root.
+
 ## v2.3.1 — ZMQ `xo_status` (LibreSDR package)
 
 Userspace / services: same dual-PPS mux bitstream as the v2.3.0 LibreSDR lab image.

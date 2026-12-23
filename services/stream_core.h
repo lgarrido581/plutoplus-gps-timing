@@ -1,8 +1,9 @@
 /*
  * stream_core.h - continuous, GPS-timed RX stream for pluto_ctld (stream_start/_stop).
  *
- * The stream runs on its own thread: RX0 (and RX1 with channels = 2) goes out as one
- * ZMQ PUSH message per DMA block, an iqwire.h header + the ci16 samples (zero-copy).
+ * The stream runs on its own thread: one RX input (RX0, or RX1 with rx_port = 2) or
+ * both (channels = 2) goes out as one ZMQ PUSH message per DMA block, an iqwire.h
+ * header + the ci16 samples (zero-copy).
  * Sample 0 of every epoch lands on a PPS edge (the held-arm start of capture_core); the
  * DMA then free-runs, and each later PPS edge rides along as a marker. A DMA overflow, a
  * lag past the queue or a send failure ends the epoch; a new one starts on the next PPS
@@ -25,6 +26,7 @@ typedef struct {
     double    gain_db;       /* manual RX gain when have_gain, else slow_attack AGC */
     int       have_gain;
     int       channels;      /* 1, or 2 (2R2T mode) */
+    int       rx_port;       /* 1 (default) or 2; only with channels = 1 */
     double    block_ms;      /* DMA block length, 10..300 ms */
     int       nblocks;       /* kernel blocks queued, 2..32 */
 } stream_req_t;

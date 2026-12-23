@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SD="${1:-$ROOT/output/libresdr-sd}"
-DROPIN="${2:-$ROOT/output/libresdr-stream-dropin/pluto_ctld-v2.3.0}"
+DROPIN="${2:-$ROOT/output/libresdr-stream-dropin/pluto_ctld-v2.3.2}"
 PPS_SRC_SH="${PPS_SRC_SH:-$ROOT/hdl/pps_counter/set_pps_source.sh}"
 WORKDIR="${TMPDIR:-/tmp}/libresdr-ramdisk-bake-$$"
 
@@ -38,6 +38,7 @@ cp -f "$DROPIN" usr/bin/pluto_ctld
 chmod 755 usr/bin/pluto_ctld
 chmod 4755 bin/busybox
 strings usr/bin/pluto_ctld | grep -q stream_start
+strings usr/bin/pluto_ctld | grep -q rx_port
 
 # Dual-PPS mux (CTRL[2]): default front MMCX after boot; override via
 # /etc/gps-pps-source or set_pps_source.sh cn1|mmcx.
