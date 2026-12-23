@@ -59,6 +59,18 @@ generated either way. Real net names confirmed from the Pluto BD: AXI clock
 `system_project.tcl`) because the BD is built during `adi_project_create`, before the
 top-level file list is added.
 
+### Dual PPS mux (LibreSDR)
+
+`pps_in_alt` + CTRL[2] select a second package pin without a new bitstream.
+LibreSDR wires CN1/G15 → `pps_in`, MMCX/K18 → `pps_in_alt`, and
+`pps_selected` → EMIO `/dev/pps0`. Pluto ties `pps_in_alt` to GND.
+
+```sh
+devmem 0x7C460004 32 0x5          # MMCX (enable|pps_src)
+set_pps_source.sh mmcx            # same
+python3 read_counter.py --pps-src cn1
+```
+
 ## Device tree / software access
 
 Simplest: read the registers from userspace by `mmap`-ing `/dev/mem` at the

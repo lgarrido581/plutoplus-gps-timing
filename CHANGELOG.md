@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — LibreSDR dual PPS (CN1 + MMCX)
+
+Bitstream change on LibreSDR: both PPS connectors are wired, with runtime select.
+Pluto+ ties the new `pps_in_alt` input low.
+
+- `pps_counter` gains `pps_in_alt`, CTRL[2] source select, STATUS bit1 source
+  mirror, and `pps_selected` for EMIO `/dev/pps0`.
+- LibreSDR overlay maps CN1/G15 to `pps_in` and front MMCX/K18 to `pps_in_alt`,
+  both LVCMOS33. Default after boot is MMCX (`/etc/gps-pps-source`).
+- `xo_correct`, smoke test, and S70 treat STATUS bit0 as `pps_present`, so
+  `0x3` with MMCX selected still counts as a live latch.
+- SD validator rejects a ramdisk whose `bin/busybox` is not uid/gid 0.
+
 ## v2.2.0 — continuous GPS-timed stream, cyclic TX, gate and rate-change fixes
 
 Services only: the FPGA bitstream is the pinned known-good `working.bit` (fpga@1 sha256

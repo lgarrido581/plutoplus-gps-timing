@@ -30,6 +30,26 @@ if ident != 0x50505343:  # "PPSC"
     sys.exit(1)
 print("pps_counter present (ID='PPSC') @ 0x%08X" % BASE)
 
+if "--pps-src" in sys.argv:
+    # LibreSDR dual-PPS mux: CTRL[2] selects pps_in (cn1/G15) vs pps_in_alt (mmcx/K18).
+    #   python3 read_counter.py --pps-src mmcx
+    #   python3 read_counter.py --pps-src cn1
+    #   python3 read_counter.py --pps-src status
+    i = sys.argv.index("--pps-src")
+    arg = sys.argv[i + 1].lower() if len(sys.argv) > i + 1 else "status"
+    cur = rd(0x04) | 0x1  # keep enable
+    if arg in ("mmcx", "alt", "1", "k18"):
+        wr(0x04, cur | 0x4)
+    elif arg in ("cn1", "g15", "0", "primary"):
+        wr(0x04, cur & ~0x4)
+    elif arg not in ("status", "show"):
+        print("usage: --pps-src mmcx|cn1|status", file=sys.stderr)
+        sys.exit(2)
+    c = rd(0x04)
+    src = "mmcx" if (c & 0x4) else "cn1"
+    print(f"CTRL=0x{c:08X}  pps_src={src}  (CTRL[2]={'1' if c & 0x4 else '0'})")
+    sys.exit(0)
+
 if "--gpio" in sys.argv:
     # I/O voltage test (pluto-gpiotest.frm only): drive F20/F19 high/low via
     # CTRL[5:4], then measure the pin with a DMM (high == bank-35 VCCO).

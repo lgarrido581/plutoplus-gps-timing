@@ -40,6 +40,8 @@ def set_kconfig(path: Path, values: dict[str, bool]) -> None:
 
 
 # ---- top-level ports: reclaim expansion SPI K14/J14 for GPS UART ----
+# Dual PPS inputs (CN1 G15 + front MMCX K18); pps_counter muxes via CTRL[2]
+# and drives EMIO so /dev/pps0 follows the selected source.
 top = HDL / "system_top.v"
 replace(
     top,
@@ -47,7 +49,8 @@ replace(
   output          pl_spi_mosi,
   input           pl_spi_miso
 """,
-    """  input           gps_pps,
+    """  input           gps_pps_cn1,
+  input           gps_pps_mmcx,
   input           gps_uart_rx,
   output          gps_uart_tx
 """,
@@ -56,8 +59,9 @@ replace(
     top,
     "  assign gpio_i[16:14] = gpio_o[16:14];",
     """  assign gpio_i[16:14] = gpio_o[16:14];
-  // Zynq GPIO numbers 54..78 are EMIO[0..24]; PPS is GPIO 71.
-  assign gpio_i[24:17] = {7'b0, gps_pps};""",
+  // Zynq GPIO numbers 54..78 are EMIO[0..24]; PPS is GPIO 71 (selected mux out).
+  wire gps_pps_sel;
+  assign gpio_i[24:17] = {7'b0, gps_pps_sel};""",
 )
 replace(
     top,
@@ -69,7 +73,9 @@ replace(
     .spi_sdo_i(1'b0),
     .spi_sdo_o(pl_spi_mosi),
 """,
-    """    .gps_pps (gps_pps),
+    """    .gps_pps_cn1 (gps_pps_cn1),
+    .gps_pps_mmcx (gps_pps_mmcx),
+    .gps_pps_sel (gps_pps_sel),
     .gps_uart_rx (gps_uart_rx),
     .gps_uart_tx (gps_uart_tx),
 """,
@@ -91,7 +97,9 @@ replace(
 """,
     """create_bd_port -dir I spi_sdi_i
 
-create_bd_port -dir I gps_pps
+create_bd_port -dir I gps_pps_cn1
+create_bd_port -dir I gps_pps_mmcx
+create_bd_port -dir O gps_pps_sel
 create_bd_port -dir I gps_uart_rx
 create_bd_port -dir O gps_uart_tx
 """,
@@ -137,9 +145,12 @@ replace(
     """ad_connect  axi_ad9361/tdd_sync GND
 
 # GPS sample counter and PPS-anchored DMA gating.
+# Dual PPS: pps_in=CN1/G15, pps_in_alt=MMCX/K18; CTRL[2] selects; pps_selected -> EMIO.
 create_bd_cell -type module -reference pps_counter pps_counter_0
 ad_connect axi_ad9361/l_clk pps_counter_0/cnt_clk
-ad_connect gps_pps pps_counter_0/pps_in
+ad_connect gps_pps_cn1 pps_counter_0/pps_in
+ad_connect gps_pps_mmcx pps_counter_0/pps_in_alt
+ad_connect pps_counter_0/pps_selected gps_pps_sel
 
 set TDD_CHANNEL_CNT 3
 set TDD_DEFAULT_POL 0b010
@@ -218,8 +229,11 @@ replace(
 set_property  -dict {PACKAGE_PIN  J14  IOSTANDARD LVCMOS33} [get_ports pl_spi_miso]
 set_property  -dict {PACKAGE_PIN  N15  IOSTANDARD LVCMOS33} [get_ports pl_spi_mosi]
 """,
-    """# LibreSDR GPS header: bank 35 is powered at 3.3 V.
-set_property -dict {PACKAGE_PIN G15 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps]
+    """# LibreSDR dual PPS (bank 35, VCCO=3.3V). Runtime mux via pps_counter CTRL[2]:
+#   0 = gps_pps_cn1 (CN1 EXT_GPIO0 / G15), 1 = gps_pps_mmcx (front MMCX / K18).
+# Keep UART on expansion header pins for optional on-SDR NMEA later.
+set_property -dict {PACKAGE_PIN G15 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps_cn1]
+set_property -dict {PACKAGE_PIN K18 IOSTANDARD LVCMOS33 PULLDOWN TRUE} [get_ports gps_pps_mmcx]
 set_property -dict {PACKAGE_PIN K14 IOSTANDARD LVCMOS33} [get_ports gps_uart_rx]
 set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVCMOS33} [get_ports gps_uart_tx]
 """,
@@ -241,6 +255,7 @@ set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/ppsd_s1
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/ppss_s1_reg*}]
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/en_sync_reg*}]
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/clr_sync_reg*}]
+set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/src_sync_reg*}]
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/pps_meta_reg*}]
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/lc_s1_reg*}]
 set_false_path -to [get_cells -hier -filter {NAME =~ *pps_counter_0/inst/lseq_s1_reg*}]
