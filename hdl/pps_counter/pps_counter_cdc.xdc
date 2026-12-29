@@ -23,7 +23,7 @@ set_bus_skew 4.000 -from $pps_sources -to $pps_to_rx_d
 set pps_first [get_cells -quiet -hier -filter {NAME =~ *pps_counter_0/inst/pps_meta_reg?0?}]
 set_false_path -to [get_pins -of_objects $pps_first -filter {REF_PIN_NAME == D}]
 
-# Reset arrives from the AXI domain into the first synchronizer stage only; the
-# second stage and the whole reset fanout remain timed against the RX clock.
-set pps_reset_first [get_cells -quiet -hier -filter {NAME =~ *pps_counter_0/inst/cnt_reset_sync_reg?0?}]
-set_false_path -to [get_pins -of_objects $pps_reset_first -filter {REF_PIN_NAME == D || REF_PIN_NAME == R || REF_PIN_NAME == S}]
+# Reset arrives from the AXI domain on the asynchronous pins of the catch stage
+# only; its output, the synchronizer and the whole reset fanout remain timed.
+set pps_reset_catch [get_cells -quiet -hier -filter {NAME =~ *pps_counter_0/inst/cnt_reset_catch_reg*}]
+set_false_path -to [get_pins -of_objects $pps_reset_catch -filter {REF_PIN_NAME == CLR || REF_PIN_NAME == PRE}]

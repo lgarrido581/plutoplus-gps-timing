@@ -5,8 +5,9 @@
  `define CNT_HALF 2.0
 `endif
 module tb_pps_cdc;
-    reg cnt_clk = 0, axi_clk = 0, resetn = 0, pps = 0;
-    always #(`CNT_HALF) cnt_clk = ~cnt_clk;
+    reg cnt_clk = 0, axi_clk = 0, resetn = 0, pps = 0, cnt_run = 1;
+    integer reopened, k;
+    always #(`CNT_HALF) if (cnt_run) cnt_clk = ~cnt_clk;
     always #5 axi_clk = ~axi_clk;
 
     reg  [6:0]  awaddr = 0, araddr = 0;
@@ -109,9 +110,36 @@ module tb_pps_cdc;
         check(tdd_enable === 1'b0, "window closed after reset");
         armed_check = 0;
 
+        // 6. a reset pulse that happens entirely while the sample clock is stopped
+        resetn = 1; repeat (30) @(posedge axi_clk); repeat (30) @(posedge cnt_clk);
+        wr(7'h20, 32'd40); wr(7'h24, 32'd0); wr(7'h28, 32'd40); wr(7'h1C, 32'h5);
+        repeat (40) @(posedge axi_clk); repeat (600) @(posedge cnt_clk);
+        check(tdd_enable === 1'b1, "window open before stopped-clock reset");
+        @(negedge cnt_clk); cnt_run = 0;
+        repeat (10) @(posedge axi_clk); resetn = 0; repeat (10) @(posedge axi_clk); resetn = 1;
+        repeat (10) @(posedge axi_clk); cnt_run = 1;
+        repeat (8) @(posedge cnt_clk); #0.1;
+        check(dut.counter < 32'd32, "stopped-clock reset pulse still resets the counter");
+        reopened = 0;
+        repeat (300) begin @(posedge cnt_clk); #0.1; if (tdd_enable === 1'b1) reopened = reopened + 1; end
+        check(reopened == 0, "no window from pre-reset configuration after reset");
+
+        // 7. exactly 256 configuration writes and clears while the clock is stopped
+        wr(7'h20, 32'd1000); wr(7'h28, 32'd50); wr(7'h1C, 32'h5);
+        repeat (40) @(posedge axi_clk); repeat (400) @(posedge cnt_clk);
+        @(negedge cnt_clk); cnt_run = 0;
+        repeat (10) @(posedge axi_clk);
+        for (k = 0; k < 255; k = k + 1) wr(7'h28, 32'd10);
+        wr(7'h20, 32'd20);
+        for (k = 0; k < 256; k = k + 1) wr(7'h04, 32'h3);
+        a = dut.counter; cnt_run = 1;
+        repeat (40) @(posedge axi_clk); repeat (60) @(posedge cnt_clk); #0.1;
+        check(dut.frame_cnt < 32'd20, "new FRAME_LEN applies after 256 writes");
+        check(dut.counter < a, "clear applies after 256 requests");
+
         if (failures == 0) $display("PPS_CDC_TEST_PASS");
-        else $display("PPS_CDC_TEST_FAIL count=%0d", failures);
+        else $fatal(1, "PPS_CDC_TEST_FAIL count=%0d", failures);
         $finish;
     end
-    initial begin #2000000; $display("PPS_CDC_TEST_FAIL timeout"); $finish; end
+    initial begin #20000000; $fatal(1, "PPS_CDC_TEST_FAIL timeout"); end
 endmodule

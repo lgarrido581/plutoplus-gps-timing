@@ -19,12 +19,12 @@ module tb_pps_reset;
         begin
             @(negedge cnt_clk);
             #(phase) resetn = 1;
-            @(posedge cnt_clk); #0.01;
+            repeat (3) @(posedge cnt_clk); #0.01;
             if (dut.cnt_resetn_local !== 0 || dut.counter !== 0)
-                $fatal(1, "Reset released before both synchronizer stages settled");
+                $fatal(1, "Reset released before catch and synchronizer stages settled");
             @(posedge cnt_clk); #0.01;
             if (dut.cnt_resetn_local !== 1 || dut.counter !== 0)
-                $fatal(1, "Reset release did not occur on second cnt_clk edge");
+                $fatal(1, "Reset release did not occur on fourth cnt_clk edge");
             repeat (12) @(posedge cnt_clk);
             #0.01;
             if (dut.counter == 0) $fatal(1, "Counter did not resume after reset");

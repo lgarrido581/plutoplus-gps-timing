@@ -125,14 +125,21 @@ module pps_counter #(
     input  wire                              s_axi_rready
 );
 
-    // The board's reset comes from the AXI/FCLK domain. It is synchronized with
-    // no asynchronous path and every counter-domain flop uses it synchronously:
-    // the window flops reach the RX DMA RAM write controls, which must never
-    // move between cnt_clk edges. If cnt_clk is stopped the DMA write side is
-    // stopped too; reset takes effect two edges after the clock returns.
+    // The board's reset comes from the AXI/FCLK domain. A catch stage asserts
+    // asynchronously, so a pulse is remembered even while cnt_clk is stopped.
+    // It feeds an ordinary two-flop synchronizer whose output every
+    // counter-domain flop uses synchronously: the window flops reach the RX DMA
+    // RAM write controls, which must never move between cnt_clk edges. Reset
+    // takes effect within three edges of the clock running.
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+    reg [1:0] cnt_reset_catch = 2'b00;
+    always @(posedge cnt_clk or negedge cnt_resetn) begin
+        if (!cnt_resetn) cnt_reset_catch <= 2'b00;
+        else cnt_reset_catch <= {cnt_reset_catch[0], 1'b1};
+    end
     (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
     reg [1:0] cnt_reset_sync = 2'b00;
-    always @(posedge cnt_clk) cnt_reset_sync <= {cnt_reset_sync[0], cnt_resetn};
+    always @(posedge cnt_clk) cnt_reset_sync <= {cnt_reset_sync[0], cnt_reset_catch[1]};
     wire cnt_resetn_local = cnt_reset_sync[1];
 
     // ----------------------------------------------------------------- //
@@ -165,10 +172,10 @@ module pps_counter #(
     reg         rx_stop_one     = 1'b0;
     reg         tx_start_one    = 1'b0;
     reg         tx_stop_one     = 1'b0;
-    // Count writes, so that the counter domain sees an event even if a whole
-    // write sequence falls between two handshakes.
-    reg  [7:0]  cfg_gen = 8'd0;     // writes to FRAME_LEN / RX_* / TX_*
-    reg  [7:0]  clr_gen = 8'd0;     // CTRL.clear requests
+    // Sticky requests, cleared only when loaded into the bundle, so none is lost
+    // however long the sample clock is stopped.
+    reg         cfg_dirty = 1'b0;   // FRAME_LEN / RX_* / TX_* written
+    reg         clr_dirty = 1'b0;   // CTRL.clear requested
 
     // ----------------------------------------------------------------- //
     // Clock-domain crossing: a free-running two-phase handshake. Each bus is
@@ -178,7 +185,7 @@ module pps_counter #(
     //   AXI: when ack == req, capture status_hold, load cfg_hold, flip req
     //   CNT: when req != ack, capture cfg_hold, load status_hold, flip ack
     // ----------------------------------------------------------------- //
-    localparam integer CFG_W = 8 + 8 + 1 + 5 + 8 + 5*32;
+    localparam integer CFG_W = 1 + 1 + 1 + 5 + 8 + 5*32;
     localparam integer STS_W = 8*32;
     reg  [CFG_W-1:0] cfg_hold = {CFG_W{1'b0}};     // AXI domain
     reg  [CFG_W-1:0] cfg_act  = {CFG_W{1'b0}};     // counter domain
@@ -192,19 +199,28 @@ module pps_counter #(
     // one-cycle pulses, registered together with the bundle that causes them
     reg  cnt_clr = 1'b0;
     reg  cfg_new = 1'b0;                           // restart the frame
+    // A bundle pending across a reset is stale: windows stay shut until the
+    // second bundle consumed after reset.
+    reg [1:0] cfg_fresh = 2'b00;
+    wire cfg_wr, clr_wr;                           // AXI write strobes
 
     wire [CFG_W-1:0] cfg_now = {
-        clr_gen, cfg_gen, ctrl_enable, tdd_ctrl,
+        clr_dirty, cfg_dirty, ctrl_enable, tdd_ctrl,
         tx_stop_one, tx_start_one, rx_stop_one, rx_start_one,
         tx_zero_active, rx_zero_active, frame_len_one, frame_len_valid,
         tx_stop_m2, tx_start_m2, rx_stop_m2, rx_start_m2, frame_len_m2};
 
     always @(posedge s_axi_aclk) begin
         ack_sync <= {ack_sync[0], xfer_ack};
+        cfg_dirty <= cfg_dirty | cfg_wr;
+        clr_dirty <= clr_dirty | clr_wr;
         if (ack_sync[1] == xfer_req) begin
             status_snap <= status_hold;
             cfg_hold    <= cfg_now;
             xfer_req    <= ~xfer_req;
+            // a write landing on this edge is not in cfg_now yet: keep it
+            cfg_dirty   <= cfg_wr;
+            clr_dirty   <= clr_wr;
         end
     end
 
@@ -213,26 +229,28 @@ module pps_counter #(
         cnt_clr  <= 1'b0;
         cfg_new  <= 1'b0;
         if (req_sync[1] != xfer_ack) begin
-            cnt_clr     <= (cfg_hold[CFG_W-1 -: 8] != cfg_act[CFG_W-1 -: 8]);
-            cfg_new     <= (cfg_hold[CFG_W-9 -: 8] != cfg_act[CFG_W-9 -: 8]);
+            cnt_clr     <= cfg_hold[CFG_W-1];
+            cfg_new     <= cfg_hold[CFG_W-2];
             cfg_act     <= cfg_hold;
             status_hold <= status_now;
             xfer_ack    <= req_sync[1];
+            cfg_fresh   <= {cfg_fresh[0], 1'b1};
         end
+        if (!cnt_resetn_local) cfg_fresh <= 2'b00;
     end
 
     // counter-domain view of the bundle
-    wire [7:0]  clr_gen_c, cfg_gen_c;
+    wire        clr_req_c, cfg_req_c;              // consumed via cnt_clr/cfg_new
     wire        cnt_en;
     wire [4:0]  tdd_ctrl_c;
     wire        txo_one_s2, txa_one_s2, rxo_one_s2, rxa_one_s2;
     wire        tx_zero_s2, rx_zero_s2, flen_one_s2, flen_valid_s2;
     wire [31:0] txom2_s2, txam2_s2, rxom2_s2, rxam2_s2, flenm2_s2;
-    assign {clr_gen_c, cfg_gen_c, cnt_en, tdd_ctrl_c,
+    assign {clr_req_c, cfg_req_c, cnt_en, tdd_ctrl_c,
             txo_one_s2, txa_one_s2, rxo_one_s2, rxa_one_s2,
             tx_zero_s2, rx_zero_s2, flen_one_s2, flen_valid_s2,
             txom2_s2, txam2_s2, rxom2_s2, rxam2_s2, flenm2_s2} = cfg_act;
-    wire        tdd_en    = tdd_ctrl_c[0];
+    wire        tdd_en    = tdd_ctrl_c[0] & cfg_fresh[1];
     wire        tdd_ppsr  = tdd_ctrl_c[1];   // re-anchor frame on PPS
     wire        tdd_drive = tdd_ctrl_c[2];
     wire        tdd_txpol = tdd_ctrl_c[3];
@@ -369,6 +387,10 @@ module pps_counter #(
     // AXI4-Lite write channel
     // ----------------------------------------------------------------- //
     reg [C_S_AXI_ADDR_WIDTH-1:0] awaddr_q;
+    wire wr_fire = s_axi_aresetn && s_axi_awready && s_axi_awvalid &&
+                   s_axi_wready && s_axi_wvalid;
+    assign cfg_wr = wr_fire && awaddr_q[6:2] >= 5'h08 && awaddr_q[6:2] <= 5'h0C;
+    assign clr_wr = wr_fire && awaddr_q[6:2] == 5'h01 && s_axi_wdata[1];
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
             s_axi_awready <= 0; s_axi_wready <= 0; s_axi_bvalid <= 0;
@@ -392,11 +414,9 @@ module pps_counter #(
             else s_axi_wready <= 1'b0;
             // perform write
             if (s_axi_awready && s_axi_awvalid && s_axi_wready && s_axi_wvalid) begin
-                if (awaddr_q[6:2] >= 5'h08 && awaddr_q[6:2] <= 5'h0C) cfg_gen <= cfg_gen + 8'd1;
                 case (awaddr_q[6:2])
                     4'h1: begin                       // 0x04 CTRL
                         ctrl_enable <= s_axi_wdata[0];
-                        if (s_axi_wdata[1]) clr_gen <= clr_gen + 8'd1;
                         ctrl_gpio   <= s_axi_wdata[5:4];
                     end
                     4'h7: tdd_ctrl  <= s_axi_wdata[4:0];  // 0x1C TDD_CTRL
