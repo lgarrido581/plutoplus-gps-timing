@@ -9,7 +9,7 @@ report_cdc -details -file $reports/cdc.rpt
 report_exceptions -coverage -file $reports/exception_coverage.rpt
 report_bus_skew -warn_on_violation -file $reports/bus_skew.rpt
 
-foreach pattern {cnt_reset_sync_reg* gray_s1_reg* gray_s2_reg* fgray_s1_reg* fgray_s2_reg*} {
+foreach pattern {cnt_reset_sync_reg* req_sync_reg* ack_sync_reg*} {
     set cells [get_cells -quiet -hier -filter "NAME =~ *pps_counter_0/inst/$pattern"]
     if {![llength $cells]} {error "Expected synchronizer registers missing: $pattern"}
     foreach cell $cells {

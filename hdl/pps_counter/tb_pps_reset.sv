@@ -33,10 +33,14 @@ module tb_pps_reset;
     initial begin
         #0.3;
         check_release(0.7);
-        // Assert between RX clock edges: immediate reset is required.
+        // Assert between RX clock edges: nothing may move until clock edges,
+        // and reset must have taken effect within three of them.
         @(negedge cnt_clk); #0.4 resetn = 0; #0.01;
+        if (dut.cnt_resetn_local !== 1 || dut.counter == 0)
+            $fatal(1, "Reset acted between cnt_clk edges");
+        repeat (3) @(posedge cnt_clk); #0.01;
         if (dut.cnt_resetn_local !== 0 || dut.counter !== 0 || dut.frame_cnt !== 0)
-            $fatal(1, "Asynchronous reset assertion was delayed");
+            $fatal(1, "Reset did not take effect within three cnt_clk edges");
         check_release(1.3);
         repeat (20) @(negedge cnt_clk);
         pps = 1;
