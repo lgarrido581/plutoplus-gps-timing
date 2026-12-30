@@ -16,7 +16,7 @@
 //   0x00 ID        RO  0x50505343 ("PPSC")
 //   0x04 CTRL      RW  bit0 enable(1=run, default 1), bit1 clear(self-clearing)
 //   0x08 STATUS    RO  bit0 pps_present(1 if >=1 PPS edge seen)
-//   0x0C LIVE_COUNT RO current free-running counter (CDC-synced snapshot)
+//   0x0C LIVE_COUNT RO current free-running counter (coherent snapshot)
 //   0x10 PPS_COUNT RO  counter latched at the last PPS rising edge
 //   0x14 PPS_DELTA RO  PPS_COUNT(n) - PPS_COUNT(n-1)  (== cnt_clk Hz when locked)
 //   0x18 PPS_SEQ   RO  number of PPS rising edges observed
@@ -28,15 +28,15 @@
 //   0x28 RX_STOP   RW  RX window closes (window=[start,stop); 0 disables)
 //   0x2C TX_START  RW  TX window opens
 //   0x30 TX_STOP   RW  TX window closes (0 disables)
-//   0x34 FRAME_POS RO  live frame counter (CDC-synced)
+//   0x34 FRAME_POS RO  live frame counter (coherent snapshot)
 //   0x38 FRAME_SEQ RO  frames elapsed since the last PPS (confirms FRAME_LEN divides the second)
-//   Configure while TDD disabled (TDD_CTRL.enable=0), then enable (CDC contract).
+//   Writing FRAME_LEN/RX_*/TX_* restarts the frame; configure, then enable.
 //
 // Notes:
 //   * 32-bit counter wraps ~107 s at 40 MHz / ~43 s at 100 MHz; far longer than
 //     the 1 s PPS interval, and PPS_DELTA is computed modulo-2^32 so wrap is fine.
-//   * LIVE_COUNT crosses clock domains via a Gray-code 2-FF synchronizer.
-//   * PPS_* update at most once/sec (cnt_clk), so a simple 2-FF sync is safe.
+//   * Every value crossing clock domains moves as one bundle through a
+//     handshake: status reads are coherent and a few cycles old.
 // =============================================================================
 `timescale 1ns/1ps
 
@@ -125,39 +125,31 @@ module pps_counter #(
     input  wire                              s_axi_rready
 );
 
-    // The board's reset comes from the AXI/FCLK domain. Assert immediately,
-    // but release only on cnt_clk edges so every counter-domain flop sees a
-    // recovery/removal-safe reset. Only this synchronizer's asynchronous reset
-    // pins are excepted in pps_counter_cdc.xdc; its downstream reset is timed.
+    // The board's reset comes from the AXI/FCLK domain. A catch stage asserts
+    // asynchronously, so a pulse is remembered even while cnt_clk is stopped.
+    // It feeds an ordinary two-flop synchronizer whose output every
+    // counter-domain flop uses synchronously: the window flops reach the RX DMA
+    // RAM write controls, which must never move between cnt_clk edges. Reset
+    // takes effect within three edges of the clock running.
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
+    reg [1:0] cnt_reset_catch = 2'b00;
+    always @(posedge cnt_clk or negedge cnt_resetn) begin
+        if (!cnt_resetn) cnt_reset_catch <= 2'b00;
+        else cnt_reset_catch <= {cnt_reset_catch[0], 1'b1};
+    end
     (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *)
     reg [1:0] cnt_reset_sync = 2'b00;
-    always @(posedge cnt_clk or negedge cnt_resetn) begin
-        if (!cnt_resetn) cnt_reset_sync <= 2'b00;
-        else cnt_reset_sync <= {cnt_reset_sync[0], 1'b1};
-    end
+    always @(posedge cnt_clk) cnt_reset_sync <= {cnt_reset_sync[0], cnt_reset_catch[1]};
     wire cnt_resetn_local = cnt_reset_sync[1];
 
     // ----------------------------------------------------------------- //
-    // Control bits live in the AXI domain, synced into the counter domain
+    // Control bits and TDD config live in the AXI domain. They reach the
+    // counter domain only as one bundle, through the handshake below.
     // ----------------------------------------------------------------- //
     reg        ctrl_enable = 1'b1;
-    reg        ctrl_clear  = 1'b0;     // pulse
     reg  [1:0] ctrl_gpio   = 2'b00;    // CTRL[5:4] -> gpio_out (I/O voltage test)
     assign     gpio_out    = ctrl_gpio;
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [1:0] en_sync, clr_sync;
-    always @(posedge cnt_clk) begin
-        en_sync  <= {en_sync[0],  ctrl_enable};
-        clr_sync <= {clr_sync[0], ctrl_clear};
-    end
-    wire cnt_en  = en_sync[1];
-    wire cnt_clr = clr_sync[1];
 
-    // ----------------------------------------------------------------- //
-    // TDD config (AXI domain). CDC contract: write these while TDD is
-    // DISABLED (tdd_ctrl[0]=0); the cnt_clk side only consumes them once the
-    // synced enable is high, by which point the buses are long stable (no
-    // multi-bit skew). Reconfigure = disable, write, re-enable.
-    // ----------------------------------------------------------------- //
     reg  [4:0]  tdd_ctrl  = 5'd0;   // 0 enable, 1 pps_sync_en, 2 drive_pins, 3 txnrx_pol, 4 enable_pol
     reg  [31:0] frame_len = 32'd0;  // frame length in cnt_clk samples (must divide samples/PPS)
     reg  [31:0] rx_start  = 32'd0;
@@ -180,42 +172,89 @@ module pps_counter #(
     reg         rx_stop_one     = 1'b0;
     reg         tx_start_one    = 1'b0;
     reg         tx_stop_one     = 1'b0;
+    // Sticky requests, cleared only when loaded into the bundle, so none is lost
+    // however long the sample clock is stopped.
+    reg         cfg_dirty = 1'b0;   // FRAME_LEN / RX_* / TX_* written
+    reg         clr_dirty = 1'b0;   // CTRL.clear requested
 
-    // 2-FF sync config into cnt_clk (stable-while-enabled contract above)
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [4:0] tdc_s1, tdc_s2;
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] flen_s1, flen_s2, rxa_s1, rxa_s2, rxo_s1, rxo_s2, txa_s1, txa_s2, txo_s1, txo_s2;
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] flenm2_s1, flenm2_s2, rxam2_s1, rxam2_s2, rxom2_s1, rxom2_s2;
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] txam2_s1, txam2_s2, txom2_s1, txom2_s2;
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [7:0] tdf_s1, tdf_s2;
-    always @(posedge cnt_clk) begin
-        tdc_s1  <= tdd_ctrl;  tdc_s2  <= tdc_s1;
-        flen_s1 <= frame_len; flen_s2 <= flen_s1;
-        rxa_s1  <= rx_start;  rxa_s2  <= rxa_s1;
-        rxo_s1  <= rx_stop;   rxo_s2  <= rxo_s1;
-        txa_s1  <= tx_start;  txa_s2  <= txa_s1;
-        txo_s1  <= tx_stop;   txo_s2  <= txo_s1;
-        flenm2_s1 <= frame_len_m2; flenm2_s2 <= flenm2_s1;
-        rxam2_s1  <= rx_start_m2;  rxam2_s2  <= rxam2_s1;
-        rxom2_s1  <= rx_stop_m2;   rxom2_s2  <= rxom2_s1;
-        txam2_s1  <= tx_start_m2;  txam2_s2  <= txam2_s1;
-        txom2_s1  <= tx_stop_m2;   txom2_s2  <= txom2_s1;
-        tdf_s1 <= {tx_stop_one, tx_start_one, rx_stop_one, rx_start_one,
-                   tx_zero_active, rx_zero_active, frame_len_one, frame_len_valid};
-        tdf_s2 <= tdf_s1;
+    // ----------------------------------------------------------------- //
+    // Clock-domain crossing: a free-running two-phase handshake. Each bus is
+    // held still in its source domain while the far side samples it, so every
+    // word, and the set of words, is coherent. No reset on purpose: resetting
+    // one end of a toggle handshake mid-transfer would break that guarantee.
+    //   AXI: when ack == req, capture status_hold, load cfg_hold, flip req
+    //   CNT: when req != ack, capture cfg_hold, load status_hold, flip ack
+    // ----------------------------------------------------------------- //
+    localparam integer CFG_W = 1 + 1 + 1 + 5 + 8 + 5*32;
+    localparam integer STS_W = 8*32;
+    reg  [CFG_W-1:0] cfg_hold = {CFG_W{1'b0}};     // AXI domain
+    reg  [CFG_W-1:0] cfg_act  = {CFG_W{1'b0}};     // counter domain
+    reg  [STS_W-1:0] status_hold = {STS_W{1'b0}};  // counter domain
+    reg  [STS_W-1:0] status_snap = {STS_W{1'b0}};  // AXI domain
+    reg  xfer_req = 1'b0;                          // AXI domain
+    reg  xfer_ack = 1'b0;                          // counter domain
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [1:0] req_sync = 2'b00;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [1:0] ack_sync = 2'b00;
+    wire [STS_W-1:0] status_now;
+    // one-cycle pulses, registered together with the bundle that causes them
+    reg  cnt_clr = 1'b0;
+    reg  cfg_new = 1'b0;                           // restart the frame
+    // A bundle pending across a reset is stale: windows stay shut until the
+    // second bundle consumed after reset.
+    reg [1:0] cfg_fresh = 2'b00;
+    wire cfg_wr, clr_wr;                           // AXI write strobes
+
+    wire [CFG_W-1:0] cfg_now = {
+        clr_dirty, cfg_dirty, ctrl_enable, tdd_ctrl,
+        tx_stop_one, tx_start_one, rx_stop_one, rx_start_one,
+        tx_zero_active, rx_zero_active, frame_len_one, frame_len_valid,
+        tx_stop_m2, tx_start_m2, rx_stop_m2, rx_start_m2, frame_len_m2};
+
+    always @(posedge s_axi_aclk) begin
+        ack_sync <= {ack_sync[0], xfer_ack};
+        cfg_dirty <= cfg_dirty | cfg_wr;
+        clr_dirty <= clr_dirty | clr_wr;
+        if (ack_sync[1] == xfer_req) begin
+            status_snap <= status_hold;
+            cfg_hold    <= cfg_now;
+            xfer_req    <= ~xfer_req;
+            // a write landing on this edge is not in cfg_now yet: keep it
+            cfg_dirty   <= cfg_wr;
+            clr_dirty   <= clr_wr;
+        end
     end
-    wire        tdd_en    = tdc_s2[0];
-    wire        tdd_ppsr  = tdc_s2[1];   // re-anchor frame on PPS
-    wire        tdd_drive = tdc_s2[2];
-    wire        tdd_txpol = tdc_s2[3];
-    wire        tdd_enpol = tdc_s2[4];
-    wire        flen_valid_s2 = tdf_s2[0];
-    wire        flen_one_s2   = tdf_s2[1];
-    wire        rx_zero_s2    = tdf_s2[2];
-    wire        tx_zero_s2    = tdf_s2[3];
-    wire        rxa_one_s2    = tdf_s2[4];
-    wire        rxo_one_s2    = tdf_s2[5];
-    wire        txa_one_s2    = tdf_s2[6];
-    wire        txo_one_s2    = tdf_s2[7];
+
+    always @(posedge cnt_clk) begin
+        req_sync <= {req_sync[0], xfer_req};
+        cnt_clr  <= 1'b0;
+        cfg_new  <= 1'b0;
+        if (req_sync[1] != xfer_ack) begin
+            cnt_clr     <= cfg_hold[CFG_W-1];
+            cfg_new     <= cfg_hold[CFG_W-2];
+            cfg_act     <= cfg_hold;
+            status_hold <= status_now;
+            xfer_ack    <= req_sync[1];
+            cfg_fresh   <= {cfg_fresh[0], 1'b1};
+        end
+        if (!cnt_resetn_local) cfg_fresh <= 2'b00;
+    end
+
+    // counter-domain view of the bundle
+    wire        clr_req_c, cfg_req_c;              // consumed via cnt_clr/cfg_new
+    wire        cnt_en;
+    wire [4:0]  tdd_ctrl_c;
+    wire        txo_one_s2, txa_one_s2, rxo_one_s2, rxa_one_s2;
+    wire        tx_zero_s2, rx_zero_s2, flen_one_s2, flen_valid_s2;
+    wire [31:0] txom2_s2, txam2_s2, rxom2_s2, rxam2_s2, flenm2_s2;
+    assign {clr_req_c, cfg_req_c, cnt_en, tdd_ctrl_c,
+            txo_one_s2, txa_one_s2, rxo_one_s2, rxa_one_s2,
+            tx_zero_s2, rx_zero_s2, flen_one_s2, flen_valid_s2,
+            txom2_s2, txam2_s2, rxom2_s2, rxam2_s2, flenm2_s2} = cfg_act;
+    wire        tdd_en    = tdd_ctrl_c[0] & cfg_fresh[1];
+    wire        tdd_ppsr  = tdd_ctrl_c[1];   // re-anchor frame on PPS
+    wire        tdd_drive = tdd_ctrl_c[2];
+    wire        tdd_txpol = tdd_ctrl_c[3];
+    wire        tdd_enpol = tdd_ctrl_c[4];
 
     // ----------------------------------------------------------------- //
     // Counter domain: free-run counter + PPS edge detect + latch
@@ -233,7 +272,7 @@ module pps_counter #(
     wire        pps_rise  = pps_s & ~pps_d;
     assign      pps_tick  = pps_tick_r;
 
-    always @(posedge cnt_clk or negedge cnt_resetn_local) begin
+    always @(posedge cnt_clk) begin
         if (!cnt_resetn_local) begin
             counter <= 0; pps_count <= 0; pps_prev <= 0;
             pps_delta <= 0; pps_seq <= 0; pps_meta <= 0; pps_d <= 0; pps_tick_r <= 0;
@@ -268,7 +307,7 @@ module pps_counter #(
     reg         rx_stop_event_r  = 1'b0;
     reg         tx_start_event_r = 1'b0;
     reg         tx_stop_event_r  = 1'b0;
-    always @(posedge cnt_clk or negedge cnt_resetn_local) begin
+    always @(posedge cnt_clk) begin
         if (!cnt_resetn_local) begin
             frame_cnt <= 0; frame_seq <= 0; sync_pulse <= 0;
             in_rx_r <= 0; in_tx_r <= 0;
@@ -277,7 +316,7 @@ module pps_counter #(
             tx_start_event_r <= 0; tx_stop_event_r <= 0;
         end else begin
             sync_pulse <= 1'b0;
-            if (!tdd_en || !flen_valid_s2) begin
+            if (!tdd_en || !flen_valid_s2 || cfg_new) begin
                 frame_cnt <= 0; frame_seq <= 0;
                 // Preload zero-based windows while disabled. Configuration is
                 // required to be stable before enable, so the first enabled
@@ -319,40 +358,12 @@ module pps_counter #(
                         ((in_tx_r | in_rx_r) ^ tdd_enpol) : 1'b0;
     assign tdd_armed  = tdd_en && tdd_drive;
 
-    // FRAME_POS CDC: Gray-code (changes every cnt_clk), like live_count
-    reg [31:0] fgray;
-    always @(posedge cnt_clk) fgray <= bin2gray(frame_cnt);
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] fgray_s1, fgray_s2;
-    always @(posedge s_axi_aclk) begin fgray_s1 <= fgray; fgray_s2 <= fgray_s1; end
-    wire [31:0] frame_pos = gray2bin(fgray_s2);
-    // FRAME_SEQ changes <= once/frame -> 2-FF sync
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] fseq_s1, fseq_s2;
-    always @(posedge s_axi_aclk) begin fseq_s1 <= frame_seq; fseq_s2 <= fseq_s1; end
-
-    // ----------------------------------------------------------------- //
-    // LIVE_COUNT CDC: Gray-code the free-run counter, 2-FF sync, ungray
-    // ----------------------------------------------------------------- //
-    function [31:0] bin2gray(input [31:0] b); bin2gray = b ^ (b >> 1); endfunction
-    function [31:0] gray2bin(input [31:0] g);
-        integer i; reg [31:0] b;
-        begin b[31] = g[31];
-              for (i=30;i>=0;i=i-1) b[i] = b[i+1] ^ g[i];
-              gray2bin = b; end
-    endfunction
-
-    reg [31:0] gray_cnt;
-    always @(posedge cnt_clk) gray_cnt <= bin2gray(counter);
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] gray_s1, gray_s2;
-    always @(posedge s_axi_aclk) begin gray_s1 <= gray_cnt; gray_s2 <= gray_s1; end
-    wire [31:0] live_count = gray2bin(gray_s2);
-
     // ----------------------------------------------------------------- //
     // DMA-start latch: capture `counter` on a rising edge of latch_trig
     // (= axi_tdd tdd_channel_1 = the RX-DMA sync). latch_count then holds the
     // exact cnt_clk count of the capture's first sample. tdd_channel_1 is in the
     // cnt_clk (l_clk) domain, so the capture is glitch-free, same-domain. The
-    // value changes only on a capture (<=1/frame) -> simple 2-FF sync to AXI like
-    // pps_count. latch_seq increments per latch so the host can tell it is fresh.
+    // value returns to AXI in the status bundle. latch_seq increments per latch so the host can tell it is fresh.
     // ----------------------------------------------------------------- //
     reg [31:0] latch_count = 32'd0;
     reg [31:0] latch_seq   = 32'd0;
@@ -364,29 +375,26 @@ module pps_counter #(
             latch_seq   <= latch_seq + 32'd1;
         end
     end
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] lc_s1, lc_s2, lseq_s1, lseq_s2;
-    always @(posedge s_axi_aclk) begin
-        lc_s1   <= latch_count; lc_s2   <= lc_s1;
-        lseq_s1 <= latch_seq;   lseq_s2 <= lseq_s1;
-    end
-
-    // PPS_* change <=1/sec -> simple 2-FF sync into AXI domain
-    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "NO" *) reg [31:0] ppsc_s1, ppsc_s2, ppsd_s1, ppsd_s2, ppss_s1, ppss_s2;
-    always @(posedge s_axi_aclk) begin
-        ppsc_s1 <= pps_count; ppsc_s2 <= ppsc_s1;
-        ppsd_s1 <= pps_delta; ppsd_s2 <= ppsd_s1;
-        ppss_s1 <= pps_seq;   ppss_s2 <= ppss_s1;
-    end
+    // status bundle: same order when packed and unpacked
+    assign status_now = {latch_seq, latch_count, frame_seq, frame_cnt,
+                         pps_seq, pps_delta, pps_count, counter};
+    wire [31:0] lseq_s2, lc_s2, fseq_s2, frame_pos, ppss_s2, ppsd_s2, ppsc_s2, live_count;
+    assign {lseq_s2, lc_s2, fseq_s2, frame_pos,
+            ppss_s2, ppsd_s2, ppsc_s2, live_count} = status_snap;
     wire        pps_present = (ppss_s2 != 32'd0);
 
     // ----------------------------------------------------------------- //
     // AXI4-Lite write channel
     // ----------------------------------------------------------------- //
     reg [C_S_AXI_ADDR_WIDTH-1:0] awaddr_q;
+    wire wr_fire = s_axi_aresetn && s_axi_awready && s_axi_awvalid &&
+                   s_axi_wready && s_axi_wvalid;
+    assign cfg_wr = wr_fire && awaddr_q[6:2] >= 5'h08 && awaddr_q[6:2] <= 5'h0C;
+    assign clr_wr = wr_fire && awaddr_q[6:2] == 5'h01 && s_axi_wdata[1];
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
             s_axi_awready <= 0; s_axi_wready <= 0; s_axi_bvalid <= 0;
-            s_axi_bresp <= 0; ctrl_enable <= 1'b1; ctrl_clear <= 1'b0; ctrl_gpio <= 2'b00;
+            s_axi_bresp <= 0; ctrl_enable <= 1'b1; ctrl_gpio <= 2'b00;
             tdd_ctrl <= 5'd0; frame_len <= 32'd0;
             rx_start <= 32'd0; rx_stop <= 32'd0; tx_start <= 32'd0; tx_stop <= 32'd0;
             frame_len_m2 <= 32'hFFFFFFFE;
@@ -397,7 +405,6 @@ module pps_counter #(
             rx_start_one <= 0; rx_stop_one <= 0;
             tx_start_one <= 0; tx_stop_one <= 0;
         end else begin
-            ctrl_clear <= 1'b0;  // auto-clear pulse
             // address latch
             if (!s_axi_awready && s_axi_awvalid && s_axi_wvalid) begin
                 s_axi_awready <= 1'b1; awaddr_q <= s_axi_awaddr;
@@ -410,7 +417,6 @@ module pps_counter #(
                 case (awaddr_q[6:2])
                     4'h1: begin                       // 0x04 CTRL
                         ctrl_enable <= s_axi_wdata[0];
-                        ctrl_clear  <= s_axi_wdata[1];
                         ctrl_gpio   <= s_axi_wdata[5:4];
                     end
                     4'h7: tdd_ctrl  <= s_axi_wdata[4:0];  // 0x1C TDD_CTRL

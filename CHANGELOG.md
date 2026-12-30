@@ -11,6 +11,9 @@
   `/dev/pps0`. **Not validated with a real 1PPS yet**: the firmware boots and
   `/dev/pps0` registers, but until the checklist in `docs/FISHBALL.md` passes,
   timing on this board is NTP-grade (chrony from the u-boot `ntp_server`).
+- `pps_counter` (shared by all targets): configuration and status cross clock
+  domains as one handshaked bundle, downstream reset is synchronous, and reset
+  and clear requests survive a stopped sample clock.
 - Added `tools/flash_sd.py`: updates an SD-boot board's card over SSH with
   backup and md5 checks; QSPI is never written.
 
